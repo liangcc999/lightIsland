@@ -27,6 +27,7 @@ enum AdjustmentKey: Int {
 final class AdjustmentKeyTap {
     private let handle: (AdjustmentKey, Double) -> Bool
     private var tap: CFMachPort?
+    private var source: CFRunLoopSource?
 
     init(handle: @escaping (AdjustmentKey, Double) -> Bool) {
         self.handle = handle
@@ -52,6 +53,7 @@ final class AdjustmentKeyTap {
                                  eventsOfInterest: events, callback: callback, userInfo: context)
         guard let tap, let source = CFMachPortCreateRunLoopSource(nil, tap, 0) else { return }
         self.tap = tap
+        self.source = source
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
     }
@@ -66,6 +68,8 @@ final class AdjustmentKeyTap {
         guard let tap else { return }
         CGEvent.tapEnable(tap: tap, enable: false)
         CFMachPortInvalidate(tap)
+        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
+        source = nil
         self.tap = nil
     }
 

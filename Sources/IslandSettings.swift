@@ -21,7 +21,8 @@ final class IslandSettings: ObservableObject {
     @Published private(set) var loginItemError: String?
 
     private static let musicKey = "MusicIslandEnabled"
-    private static let adjustmentsKey = "AdjustmentIslandEnabled"
+    // The old setting defaulted to on. Ask for a fresh opt-in before installing a global event tap.
+    private static let adjustmentsKey = "AdjustmentIslandOptIn"
     private static let externalDisplaysKey = "ExternalDisplaysIslandEnabled"
     private static let notificationsKey = "NotificationsIslandEnabled"
     private static let menuBarIconKey = "ShowsMenuBarIcon"
@@ -30,7 +31,7 @@ final class IslandSettings: ObservableObject {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        defaults.register(defaults: [Self.musicKey: true, Self.adjustmentsKey: true,
+        defaults.register(defaults: [Self.musicKey: true, Self.adjustmentsKey: false,
                                      Self.externalDisplaysKey: true, Self.notificationsKey: false, Self.menuBarIconKey: false])
         musicEnabled = defaults.bool(forKey: Self.musicKey)
         adjustmentsEnabled = defaults.bool(forKey: Self.adjustmentsKey)
@@ -155,7 +156,7 @@ struct IslandSettingsView: View {
         settingRow("音乐灵动岛", description: "播放音乐时，在屏幕顶部显示封面和播放控制。",
                    symbol: "music.note", tint: .indigo, isOn: $settings.musicEnabled)
         rowDivider
-        settingRow("音量与亮度上岛", description: "使用灵动岛显示调节提示。关闭后恢复系统提示。",
+        settingRow("音量与亮度上岛", description: "开启后会持续监听音量、静音和亮度按键，macOS 可能显示访问提示。关闭后恢复系统提示。",
                    symbol: "slider.horizontal.3", tint: .teal, isOn: $settings.adjustmentsEnabled)
         if settings.adjustmentsEnabled && !adjustments.hasHUDReplacementPermission {
             rowDivider
@@ -165,7 +166,7 @@ struct IslandSettingsView: View {
         settingRow("扩展屏上岛", description: "在扩展显示器顶部显示灵动岛。面板只在当前操作的屏幕展开。",
                    symbol: "display.2", tint: .blue, isOn: $settings.externalDisplaysEnabled)
         rowDivider
-        settingRow("通知上岛", description: "在灵动岛展示通知，并尝试关闭对应的系统横幅。",
+        settingRow("通知上岛", description: "读取系统通知横幅的标题和正文，在灵动岛展示后尝试关闭原横幅。",
                    symbol: "bell.fill", tint: .orange, isOn: $settings.notificationsEnabled)
         if settings.notificationsEnabled && !notificationBanners.hasPermission {
             rowDivider
