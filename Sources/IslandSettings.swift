@@ -1,0 +1,246 @@
+import ServiceManagement
+import SwiftUI
+
+final class IslandSettings: ObservableObject {
+    @Published var musicEnabled: Bool {
+        didSet { defaults.set(musicEnabled, forKey: Self.musicKey) }
+    }
+    @Published var adjustmentsEnabled: Bool {
+        didSet { defaults.set(adjustmentsEnabled, forKey: Self.adjustmentsKey) }
+    }
+    @Published var externalDisplaysEnabled: Bool {
+        didSet { defaults.set(externalDisplaysEnabled, forKey: Self.externalDisplaysKey) }
+    }
+    @Published var notificationsEnabled: Bool {
+        didSet { defaults.set(notificationsEnabled, forKey: Self.notificationsKey) }
+    }
+    @Published var showsMenuBarIcon: Bool {
+        didSet { defaults.set(showsMenuBarIcon, forKey: Self.menuBarIconKey) }
+    }
+    @Published private(set) var loginItemStatus: SMAppService.Status = .notRegistered
+    @Published private(set) var loginItemError: String?
+
+    private static let musicKey = "MusicIslandEnabled"
+    private static let adjustmentsKey = "AdjustmentIslandEnabled"
+    private static let externalDisplaysKey = "ExternalDisplaysIslandEnabled"
+    private static let notificationsKey = "NotificationsIslandEnabled"
+    private static let menuBarIconKey = "ShowsMenuBarIcon"
+    private static let loginItemConfiguredKey = "LoginItemConfigured"
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        defaults.register(defaults: [Self.musicKey: true, Self.adjustmentsKey: true,
+                                     Self.externalDisplaysKey: true, Self.notificationsKey: false, Self.menuBarIconKey: false])
+        musicEnabled = defaults.bool(forKey: Self.musicKey)
+        adjustmentsEnabled = defaults.bool(forKey: Self.adjustmentsKey)
+        externalDisplaysEnabled = defaults.bool(forKey: Self.externalDisplaysKey)
+        notificationsEnabled = defaults.bool(forKey: Self.notificationsKey)
+        showsMenuBarIcon = defaults.bool(forKey: Self.menuBarIconKey)
+    }
+
+    var startsAtLogin: Bool { loginItemStatus == .enabled || loginItemStatus == .requiresApproval }
+
+    func configureDefaultLoginItem() {
+        refreshLoginItem()
+        if !defaults.bool(forKey: Self.loginItemConfiguredKey) { setStartsAtLogin(true) }
+    }
+
+    func refreshLoginItem() {
+        let status = SMAppService.mainApp.status
+        if loginItemStatus != status {
+            loginItemStatus = status
+            loginItemError = nil
+        }
+    }
+
+    func setStartsAtLogin(_ enabled: Bool) {
+        refreshLoginItem()
+        loginItemError = nil
+        let service = SMAppService.mainApp
+        defer { refreshLoginItem() }
+        do {
+            if enabled && !startsAtLogin { try service.register() }
+            if !enabled && startsAtLogin { try service.unregister() }
+            defaults.set(true, forKey: Self.loginItemConfiguredKey)
+        } catch {
+            loginItemError = enabled ? "无法添加登录项。" : "无法移除登录项。"
+        }
+    }
+}
+
+struct IslandSettingsView: View {
+    private enum Page {
+        case island, keyboardCleaning, application
+
+        var title: String {
+            switch self {
+            case .island: "功能"
+            case .keyboardCleaning: "清洁键盘"
+            case .application: "应用设置"
+            }
+        }
+    }
+
+    @ObservedObject var settings: IslandSettings
+    @ObservedObject var adjustments: SystemAdjustments
+    @ObservedObject var keyboardCleaning: KeyboardCleaning
+    @ObservedObject var notificationBanners: NotificationBanners
+    @State private var page: Page = .island
+
+    var body: some View {
+        HStack(spacing: 0) {
+            sidebar
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(page.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+
+                    VStack(spacing: 0) {
+                        switch page {
+                        case .island: islandRows
+                        case .keyboardCleaning: keyboardCleaningRows
+                        case .application: applicationRows
+                        }
+                    }
+                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12).strokeBorder(Color(nsColor: .separatorColor).opacity(0.5))
+                            .allowsHitTesting(false)
+                    }
+                }
+                .frame(maxWidth: 650)
+                .padding(24)
+                .frame(maxWidth: .infinity)
+            }
+            .background(Color(nsColor: .windowBackgroundColor))
+        }
+        .frame(minWidth: 620, minHeight: 270)
+    }
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            sidebarButton("灵动岛", symbol: "rectangle.topthird.inset.filled", destination: .island)
+            sidebarButton("清洁键盘", symbol: "keyboard", destination: .keyboardCleaning)
+            Spacer(minLength: 0)
+            sidebarButton("应用设置", symbol: "gearshape", destination: .application)
+        }
+        .padding(12)
+        .padding(.top, 8)
+        .frame(width: 152)
+        .background(Color(nsColor: .underPageBackgroundColor))
+    }
+
+    private func sidebarButton(_ title: String, symbol: String, destination: Page) -> some View {
+        Button {
+            page = destination
+            if destination == .keyboardCleaning { keyboardCleaning.refreshPermission() }
+            if destination == .application { settings.refreshLoginItem() }
+        } label: {
+            Label(title, systemImage: symbol)
+                .font(.system(size: 13, weight: .semibold))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(page == destination ? Color.accentColor.opacity(0.17) : .clear, in: RoundedRectangle(cornerRadius: 7))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(page == destination ? .isSelected : [])
+    }
+
+    @ViewBuilder private var islandRows: some View {
+        settingRow("音乐灵动岛", description: "播放音乐时，在屏幕顶部显示封面和播放控制。",
+                   symbol: "music.note", tint: .indigo, isOn: $settings.musicEnabled)
+        rowDivider
+        settingRow("音量与亮度上岛", description: "使用灵动岛显示调节提示。关闭后恢复系统提示。",
+                   symbol: "slider.horizontal.3", tint: .teal, isOn: $settings.adjustmentsEnabled)
+        if settings.adjustmentsEnabled && !adjustments.hasHUDReplacementPermission {
+            rowDivider
+            permissionRow("授予辅助功能权限后，灵动岛才能替换系统提示。", open: adjustments.requestHUDReplacement)
+        }
+        rowDivider
+        settingRow("扩展屏上岛", description: "在扩展显示器顶部显示灵动岛。面板只在当前操作的屏幕展开。",
+                   symbol: "display.2", tint: .blue, isOn: $settings.externalDisplaysEnabled)
+        rowDivider
+        settingRow("通知上岛", description: "在灵动岛展示通知，并尝试关闭对应的系统横幅。",
+                   symbol: "bell.fill", tint: .orange, isOn: $settings.notificationsEnabled)
+        if settings.notificationsEnabled && !notificationBanners.hasPermission {
+            rowDivider
+            permissionRow("通知上岛需要辅助功能权限才能读取通知中心。", open: AccessibilityPermission.openSettings)
+        }
+    }
+
+
+    @ViewBuilder private var keyboardCleaningRows: some View {
+        settingRow("清洁键盘", description: "暂停键盘输入，触控板和鼠标仍可用。",
+                   symbol: "keyboard", tint: .indigo, isOn: Binding(
+                    get: { keyboardCleaning.isActive },
+                    set: { enabled in
+                        if enabled { keyboardCleaning.start() } else { keyboardCleaning.stop() }
+                    }))
+        rowDivider
+        if !keyboardCleaning.hasPermission {
+            permissionRow("开启清洁键盘需要辅助功能权限。", open: AccessibilityPermission.openSettings)
+        } else {
+            Text(keyboardCleaning.couldNotStart ? "暂时无法拦截键盘输入，请稍后重试。" : "同时按住左右 ⌘ 2 秒，或用光标关闭开关。")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, 62)
+                .padding(.trailing, 16)
+                .padding(.vertical, 12)
+        }
+    }
+
+    @ViewBuilder private var applicationRows: some View {
+        settingRow("开机自启", description: "登录 macOS 后自动启动 LightIsland。",
+                   symbol: "power", tint: .green, isOn: Binding(get: { settings.startsAtLogin }, set: settings.setStartsAtLogin))
+        if let message = settings.loginItemError ?? (settings.loginItemStatus == .requiresApproval ? "请在系统设置中允许 LightIsland 在登录时启动。" : nil) {
+            rowDivider
+            permissionRow(message, buttonTitle: "打开登录项", open: SMAppService.openSystemSettingsLoginItems)
+        }
+        rowDivider
+        settingRow("在菜单栏显示图标", description: "隐藏后，可从灵动岛右键菜单或重新打开 LightIsland 进入设置。",
+                   symbol: "menubar.rectangle", tint: .blue, isOn: $settings.showsMenuBarIcon)
+    }
+
+    private var rowDivider: some View { Divider().padding(.leading, 62) }
+
+    private func settingRow(_ title: String, description: String, symbol: String, tint: Color, isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) {
+            HStack(spacing: 12) {
+                Image(systemName: symbol)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 32, height: 32)
+                    .background(tint.gradient, in: RoundedRectangle(cornerRadius: 8))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).font(.system(size: 14, weight: .medium))
+                    Text(description).font(.system(size: 12)).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 12)
+            }
+        }
+        .toggleStyle(.switch)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+    }
+
+    private func permissionRow(_ description: String, buttonTitle: String = "打开授权设置", open: @escaping () -> Void) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "info.circle").accessibilityHidden(true)
+            Text(description)
+            Spacer(minLength: 8)
+            Button(buttonTitle, action: open)
+        }
+        .font(.system(size: 12))
+        .foregroundStyle(.secondary)
+        .padding(.leading, 62)
+        .padding(.trailing, 16)
+        .padding(.vertical, 12)
+    }
+}

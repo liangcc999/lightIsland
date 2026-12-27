@@ -1,0 +1,74 @@
+name: Build and publish LightIsland DMG
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to build, for example v1.0.2
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: lightisland-release
+  queue: max
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Build and upload release asset
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.tag }}
+        run: |
+          tag="$REQUESTED_TAG"
+          if [[ -n "$tag" ]]; then
+            if ! [[ "$tag" =~ ^v1\.0\.[1-9][0-9]*$ ]]; then
+              echo "::error::Expected a release tag such as v1.0.2"
+              exit 1
+            fi
+            git checkout --detach "refs/tags/$tag"
+          else
+            # Reuse the release tag when a run is retried for the same commit.
+            tag=$(git tag --points-at HEAD --sort=-version:refname 'v1.0.*' |
+              awk '/^v1\.0\.[1-9][0-9]*$/ && !found { print; found=1 }')
+            if [[ -z "$tag" ]]; then
+              latest=$(git tag --list --sort=-version:refname 'v1.0.*' |
+                awk '/^v1\.0\.[1-9][0-9]*$/ && !found { print; found=1 }')
+              patch="${latest##*.}"
+              tag="v1.0.$((${patch:-0} + 1))"
+            fi
+          fi
+
+          name="LightIsland-$tag.dmg"
+          dmg="build/$name"
+          release_exists=false
+          if assets=$(gh release view "$tag" --json assets --jq '.assets[].name'); then
+            release_exists=true
+            if grep -Fxq "$name" <<< "$assets"; then
+              echo "$name is already attached to $tag"
+              exit 0
+            fi
+          fi
+
+          # The packager increments the previous build number in this fresh checkout.
+          printf '%s\n' "$((${tag##*.} - 1))" > .dmg-build-number
+          Scripts/package.sh
+          hdiutil verify "$dmg"
+
+          if [[ "$release_exists" == true ]]; then
+            gh release upload "$tag" "$dmg"
+          else
+            gh release create "$tag" "$dmg" --target "$(git rev-parse HEAD)" \
+              --title "LightIsland $tag" --generate-notes
+          fi
