@@ -70,7 +70,6 @@ struct Track {
 
 final class Player: ObservableObject {
     @Published var track = Track()
-    var onSourceExit: (() -> Void)?
     private var process: Process?
     private var streamOutput: FileHandle?
     private var restartWork: DispatchWorkItem?
@@ -156,7 +155,6 @@ final class Player: ObservableObject {
                 self.sourceTerminationObservation = nil
                 self.sourceApplication = nil
                 self.track = Track()
-                self.onSourceExit?()
             }
         }
     }
@@ -729,7 +727,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var hudPermissionItem: NSMenuItem?
     private var stopKeyboardCleaningItem: NSMenuItem?
     private var cleaningSleepObserver: AnyCancellable?
-    private var pendingHide: DispatchWorkItem?
     private var musicVisible = false
     private var pinned = false
     private var primaryScreen: NSScreen? {
@@ -778,9 +775,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.expand(on: nil) }
             }
         } else {
-            player.onSourceExit = { [weak self] in self?.hidePanel() }
-            visibilityObservation = player.$track.map(\.playing).removeDuplicates().sink { [weak self] playing in
-                self?.updateVisibility(playing: playing)
+            visibilityObservation = player.$track.map(\.hasTrack).removeDuplicates().sink { [weak self] hasTrack in
+                if hasTrack { self?.setMusicVisible(true) }
+                else { self?.hidePanel() }
             }
         }
         adjustments.onPresentationChange = { [weak self] adjusting in
@@ -956,7 +953,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     @objc func quit() { NSApp.terminate(nil) }
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
-        pendingHide?.cancel()
         notificationBanners.stop()
         notificationDismissal?.cancel()
         adjustments.stop()
@@ -964,24 +960,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         player.stop()
         for panel in panels.values { panel.dismiss() }
     }
-    private func updateVisibility(playing: Bool) {
-        pendingHide?.cancel()
-        pendingHide = nil
-
-        if playing {
-            setMusicVisible(true)
-        } else if expandedDisplay == nil && musicVisible {
-            let hide = DispatchWorkItem { [weak self] in
-                guard let self, !self.player.track.playing, self.expandedDisplay == nil else { return }
-                self.hidePanel()
-            }
-            pendingHide = hide
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: hide)
-        }
-    }
     private func hidePanel() {
-        pendingHide?.cancel()
-        pendingHide = nil
         for panel in panels.values { panel.contextMenu.cancelTracking() }
         setIdleHoverDisplay(nil)
         setMusicVisible(false)
@@ -1099,7 +1078,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if let display, panels[display] == nil { return }
         expandedDisplay = display
         updatePresentations(animated: true)
-        if musicVisible, !pinned { updateVisibility(playing: player.track.playing) }
     }
     private func openSourceAndCollapse() {
         closeAfter = nil

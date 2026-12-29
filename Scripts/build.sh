@@ -13,6 +13,9 @@ if [[ -z "$SIGN_IDENTITY" && -f "$ROOT/.signing-identity" ]]; then
   fi
 fi
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+if [[ "$SIGN_IDENTITY" == - ]]; then
+  printf '%s\n' '当前使用临时签名，重新安装后可能需要再次授予辅助功能权限。要保留授权，请配置固定签名身份。' >&2
+fi
 if [ -e "$APP" ]; then
   printf "输出路径已存在：%s\n" "$APP" >&2
   exit 1
