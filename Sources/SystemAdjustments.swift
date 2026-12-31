@@ -11,8 +11,10 @@ struct SystemAdjustment {
     let kind: Kind
     let level: Double
     var muted = false
+    var displayID: CGDirectDisplayID?
 
     var visibleLevel: Double { muted ? 0 : min(1, max(0, level)) }
+    var isExternalBrightness: Bool { displayID.map { CGDisplayIsBuiltin($0) == 0 } ?? false }
 
     var symbol: String {
         switch kind {
@@ -55,7 +57,10 @@ final class SystemAdjustments: ObservableObject {
         return unsafeBitCast(symbol, to: WriteBrightness.self)
     }()
 
-    private var displayID: CGDirectDisplayID?
+    private let externalBrightness = ExternalBrightness()
+    private var systemHUDEnabled = false
+    private var externalBrightnessEnabled = false
+    private var screensAsleep = false
     private var lastVolume: Volume?
     private var timer: Timer?
     private var dismissal: DispatchWorkItem?
@@ -65,46 +70,71 @@ final class SystemAdjustments: ObservableObject {
         self?.apply(key, step: step) ?? false
     }
 
+    init() {
+        externalBrightness.onAvailabilityChange = { [weak self] in self?.refreshKeyAuthorization() }
+        externalBrightness.onUserAdjustment = { [weak self] display, level in
+            self?.present(SystemAdjustment(kind: .brightness, level: level, displayID: display))
+        }
+    }
+
     func requestHUDReplacement() {
         guard timer != nil, !keyboardCleaningActive else { return }
-        keyTap.requestAuthorization()
+        if !keyTap.isAuthorized { AccessibilityPermission.openSettings() }
         refreshKeyAuthorization()
     }
 
-    func start(displayID: CGDirectDisplayID) {
-        setDisplay(displayID)
-        guard timer == nil else { return }
-        let timer = Timer(timeInterval: 0.15, repeats: true) { [weak self] _ in self?.sample() }
-        timer.tolerance = 0.03
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
+    func configure(systemHUD: Bool, externalBrightness enabled: Bool) {
+        systemHUDEnabled = systemHUD
+        if enabled != externalBrightnessEnabled {
+            externalBrightnessEnabled = enabled
+            refreshExternalDisplays(after: 0)
+        }
+        let interval: TimeInterval? = systemHUD ? 0.15 : (enabled ? 2 : nil)
+        if timer?.timeInterval != interval {
+            timer?.invalidate()
+            timer = nil
+            if let interval {
+                let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in self?.sample() }
+                timer.tolerance = interval / 5
+                RunLoop.main.add(timer, forMode: .common)
+                self.timer = timer
+            }
+        }
+        if let current, current.isExternalBrightness ? !enabled : !systemHUD {
+            dismissal?.cancel()
+            self.current = nil
+        }
         refreshKeyAuthorization()
-        lastVolume = keyTap.isActive ? readVolume() : nil
+        lastVolume = systemHUDEnabled && keyTap.isActive ? readVolume() : nil
     }
 
-    func setDisplay(_ id: CGDirectDisplayID) {
-        displayID = id
+    func refreshExternalDisplays(after delay: Double = 0.45) {
+        let ids = externalBrightnessEnabled && !screensAsleep ? NSScreen.screens.compactMap { screen -> CGDirectDisplayID? in
+            guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
+                  CGDisplayIsBuiltin(id) == 0, CGDisplayMirrorsDisplay(id) == kCGNullDirectDisplay else { return nil }
+            return id
+        } : []
+        externalBrightness.refresh(displays: ids, after: delay)
+    }
+
+    func setScreensAsleep(_ asleep: Bool) {
+        screensAsleep = asleep
+        if externalBrightnessEnabled { refreshExternalDisplays(after: 0.65) }
     }
 
     func setKeyboardCleaningActive(_ active: Bool) {
         keyboardCleaningActive = active
         refreshKeyAuthorization()
-        lastVolume = keyTap.isActive ? readVolume() : nil
+        lastVolume = systemHUDEnabled && keyTap.isActive ? readVolume() : nil
     }
 
     func stop() {
-        keyTap.stop()
-        timer?.invalidate()
-        timer = nil
-        dismissal?.cancel()
-        dismissal = nil
-        lastVolume = nil
-        current = nil
+        configure(systemHUD: false, externalBrightness: false)
     }
 
     private func sample() {
         if ProcessInfo.processInfo.systemUptime >= nextAuthorizationCheck { refreshKeyAuthorization() }
-        guard keyTap.isActive else { lastVolume = nil; return }
+        guard systemHUDEnabled, keyTap.isActive else { lastVolume = nil; return }
         let volume = readVolume()
         defer { lastVolume = volume }
 
@@ -114,9 +144,12 @@ final class SystemAdjustments: ObservableObject {
     }
 
     func refreshKeyAuthorization() {
-        guard timer != nil else { return }
         nextAuthorizationCheck = ProcessInfo.processInfo.systemUptime + 2
-        if keyboardCleaningActive { keyTap.stop() } else { keyTap.refreshAuthorization() }
+        if !keyboardCleaningActive && (systemHUDEnabled || !externalBrightness.available.isEmpty) {
+            keyTap.refreshAuthorization()
+        } else {
+            keyTap.stop()
+        }
         let authorized = keyTap.isAuthorized
         if hasHUDReplacementPermission != authorized { hasHUDReplacementPermission = authorized }
     }
@@ -124,13 +157,18 @@ final class SystemAdjustments: ObservableObject {
     private func apply(_ key: AdjustmentKey, step: Double) -> Bool {
         switch key {
         case .brightnessUp, .brightnessDown:
-            guard let displayID, let current = readBrightness(), let write = Self.writeBrightness else { return false }
+            let pointer = NSEvent.mouseLocation
+            let screen = NSScreen.screens.first { $0.frame.contains(pointer) } ?? NSScreen.main
+            guard let id = screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else { return false }
+            if CGDisplayIsBuiltin(id) == 0 {
+                return externalBrightnessEnabled && externalBrightness.step(on: id, direction: key.direction)
+            }
+            guard systemHUDEnabled, let current = builtInBrightness(on: id), let write = Self.writeBrightness else { return false }
             let target = min(1, max(0, current + key.direction * step))
-            guard target == current || write(displayID, Float(target)) == 0 else { return false }
-            let level = readBrightness() ?? target
-            present(SystemAdjustment(kind: .brightness, level: level))
+            guard target == current || write(id, Float(target)) == 0 else { return false }
+            present(SystemAdjustment(kind: .brightness, level: builtInBrightness(on: id) ?? target, displayID: id))
         case .volumeUp, .volumeDown, .mute:
-            guard let volume = readVolume() else { return false }
+            guard systemHUDEnabled, let volume = readVolume() else { return false }
             if key == .mute {
                 guard writeAudioProperty(volume.device, kAudioDevicePropertyMute, volume.muted ? UInt32(0) : UInt32(1)) else { return false }
             } else {
@@ -154,10 +192,9 @@ final class SystemAdjustments: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: dismissal)
     }
 
-    private func readBrightness() -> Double? {
-        guard let displayID, let read = Self.readBrightness else { return nil }
+    private func builtInBrightness(on id: CGDirectDisplayID) -> Double? {
         var value: Float = 0
-        guard read(displayID, &value) == 0, value.isFinite else { return nil }
+        guard let read = Self.readBrightness, read(id, &value) == 0, value.isFinite else { return nil }
         return Double(value)
     }
 
@@ -216,6 +253,7 @@ struct AdjustmentView: View {
                 }
             }
             .frame(height: 5)
+            .animation(adjustment.isExternalBrightness ? .easeOut(duration: 0.2) : nil, value: adjustment.visibleLevel)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(adjustment.kind == .brightness ? "亮度" : "音量")

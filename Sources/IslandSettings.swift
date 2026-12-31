@@ -2,11 +2,15 @@ import ServiceManagement
 import SwiftUI
 
 final class IslandSettings: ObservableObject {
+    @Published var page: IslandSettingsPage = .island
     @Published var musicEnabled: Bool {
         didSet { defaults.set(musicEnabled, forKey: Self.musicKey) }
     }
     @Published var adjustmentsEnabled: Bool {
         didSet { defaults.set(adjustmentsEnabled, forKey: Self.adjustmentsKey) }
+    }
+    @Published var externalBrightnessEnabled: Bool {
+        didSet { defaults.set(externalBrightnessEnabled, forKey: Self.externalBrightnessKey) }
     }
     @Published var externalDisplaysEnabled: Bool {
         didSet { defaults.set(externalDisplaysEnabled, forKey: Self.externalDisplaysKey) }
@@ -17,27 +21,36 @@ final class IslandSettings: ObservableObject {
     @Published var showsMenuBarIcon: Bool {
         didSet { defaults.set(showsMenuBarIcon, forKey: Self.menuBarIconKey) }
     }
+    @Published var statusOverviewEnabled: Bool {
+        didSet { defaults.set(statusOverviewEnabled, forKey: Self.statusOverviewKey) }
+    }
     @Published private(set) var loginItemStatus: SMAppService.Status = .notRegistered
     @Published private(set) var loginItemError: String?
 
     private static let musicKey = "MusicIslandEnabled"
     // The old setting defaulted to on. Ask for a fresh opt-in before installing a global event tap.
     private static let adjustmentsKey = "AdjustmentIslandOptIn"
+    private static let externalBrightnessKey = "ExternalDisplayBrightnessEnabled"
     private static let externalDisplaysKey = "ExternalDisplaysIslandEnabled"
     private static let notificationsKey = "NotificationsIslandEnabled"
     private static let menuBarIconKey = "ShowsMenuBarIcon"
+    private static let statusOverviewKey = "StatusOverviewEnabled"
     private static let loginItemConfiguredKey = "LoginItemConfigured"
     private let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         defaults.register(defaults: [Self.musicKey: true, Self.adjustmentsKey: false,
-                                     Self.externalDisplaysKey: true, Self.notificationsKey: false, Self.menuBarIconKey: false])
+                                     Self.externalBrightnessKey: true,
+                                     Self.externalDisplaysKey: true, Self.notificationsKey: false, Self.menuBarIconKey: false,
+                                     Self.statusOverviewKey: true])
         musicEnabled = defaults.bool(forKey: Self.musicKey)
         adjustmentsEnabled = defaults.bool(forKey: Self.adjustmentsKey)
+        externalBrightnessEnabled = defaults.bool(forKey: Self.externalBrightnessKey)
         externalDisplaysEnabled = defaults.bool(forKey: Self.externalDisplaysKey)
         notificationsEnabled = defaults.bool(forKey: Self.notificationsKey)
         showsMenuBarIcon = defaults.bool(forKey: Self.menuBarIconKey)
+        statusOverviewEnabled = defaults.bool(forKey: Self.statusOverviewKey)
     }
 
     var startsAtLogin: Bool { loginItemStatus == .enabled || loginItemStatus == .requiresApproval }
@@ -70,60 +83,76 @@ final class IslandSettings: ObservableObject {
     }
 }
 
-struct IslandSettingsView: View {
-    private enum Page {
-        case island, keyboardCleaning, application
+enum IslandSettingsPage {
+    case island, menuStatus, launchpad, keyboardCleaning, application
 
-        var title: String {
-            switch self {
-            case .island: "功能"
-            case .keyboardCleaning: "清洁键盘"
-            case .application: "应用设置"
-            }
+    var title: String {
+        switch self {
+        case .island: "功能"
+        case .menuStatus: "菜单状态"
+        case .launchpad: "启动台"
+        case .keyboardCleaning: "清洁键盘"
+        case .application: "应用设置"
         }
     }
+}
 
+struct IslandSettingsView: View {
     @ObservedObject var settings: IslandSettings
     @ObservedObject var adjustments: SystemAdjustments
     @ObservedObject var keyboardCleaning: KeyboardCleaning
     @ObservedObject var notificationBanners: NotificationBanners
-    @State private var page: Page = .island
+    let launchpad: LaunchpadController
 
     var body: some View {
         HStack(spacing: 0) {
             sidebar
             Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text(page.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.secondary)
-
-                    VStack(spacing: 0) {
-                        switch page {
-                        case .island: islandRows
-                        case .keyboardCleaning: keyboardCleaningRows
-                        case .application: applicationRows
-                        }
-                    }
-                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 12).strokeBorder(Color(nsColor: .separatorColor).opacity(0.5))
-                            .allowsHitTesting(false)
-                    }
-                }
-                .frame(maxWidth: 650)
-                .padding(24)
-                .frame(maxWidth: .infinity)
+            if settings.page == .launchpad {
+                LaunchpadSettingsView(store: launchpad.store, show: launchpad.show)
+                    .onAppear(perform: launchpad.loadSettings)
+                    .background(Color(nsColor: .windowBackgroundColor))
+            } else {
+                islandSettings
             }
-            .background(Color(nsColor: .windowBackgroundColor))
         }
         .frame(minWidth: 620, minHeight: 270)
+    }
+
+    private var islandSettings: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(settings.page.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                VStack(spacing: 0) {
+                    switch settings.page {
+                    case .island: islandRows
+                    case .menuStatus: menuStatusRows
+                    case .launchpad: EmptyView()
+                    case .keyboardCleaning: keyboardCleaningRows
+                    case .application: applicationRows
+                    }
+                }
+                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12).strokeBorder(Color(nsColor: .separatorColor).opacity(0.5))
+                        .allowsHitTesting(false)
+                }
+            }
+            .frame(maxWidth: 650)
+            .padding(24)
+            .frame(maxWidth: .infinity)
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 8) {
             sidebarButton("灵动岛", symbol: "rectangle.topthird.inset.filled", destination: .island)
+            sidebarButton("菜单状态", symbol: "gauge.with.dots.needle.50percent", destination: .menuStatus)
+            sidebarButton("启动台", symbol: "square.grid.3x3", destination: .launchpad)
             sidebarButton("清洁键盘", symbol: "keyboard", destination: .keyboardCleaning)
             Spacer(minLength: 0)
             sidebarButton("应用设置", symbol: "gearshape", destination: .application)
@@ -134,9 +163,9 @@ struct IslandSettingsView: View {
         .background(Color(nsColor: .underPageBackgroundColor))
     }
 
-    private func sidebarButton(_ title: String, symbol: String, destination: Page) -> some View {
+    private func sidebarButton(_ title: String, symbol: String, destination: IslandSettingsPage) -> some View {
         Button {
-            page = destination
+            settings.page = destination
             if destination == .keyboardCleaning { keyboardCleaning.refreshPermission() }
             if destination == .application { settings.refreshLoginItem() }
         } label: {
@@ -145,22 +174,25 @@ struct IslandSettingsView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
-                .background(page == destination ? Color.accentColor.opacity(0.17) : .clear, in: RoundedRectangle(cornerRadius: 7))
+                .background(settings.page == destination ? Color.accentColor.opacity(0.17) : .clear, in: RoundedRectangle(cornerRadius: 7))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityAddTraits(page == destination ? .isSelected : [])
+        .accessibilityAddTraits(settings.page == destination ? .isSelected : [])
     }
 
     @ViewBuilder private var islandRows: some View {
         settingRow("音乐灵动岛", description: "播放音乐时，在屏幕顶部显示封面和播放控制。",
                    symbol: "music.note", tint: .indigo, isOn: $settings.musicEnabled)
         rowDivider
-        settingRow("音量与亮度上岛", description: "开启后会持续监听音量、静音和亮度按键，macOS 可能显示访问提示。关闭后恢复系统提示。",
+        settingRow("音量与内置屏亮度上岛", description: "用灵动岛替换 macOS 的音量、静音和内置屏亮度提示。",
                    symbol: "slider.horizontal.3", tint: .teal, isOn: $settings.adjustmentsEnabled)
-        if settings.adjustmentsEnabled && !adjustments.hasHUDReplacementPermission {
+        rowDivider
+        settingRow("外接显示器亮度", description: "鼠标所在的外接屏支持 DDC/CI 时，亮度键每次调节 5%，并记住亮度。调节时在该屏幕上岛。",
+                   symbol: "sun.max.fill", tint: .orange, isOn: $settings.externalBrightnessEnabled)
+        if (settings.adjustmentsEnabled || settings.externalBrightnessEnabled) && !adjustments.hasHUDReplacementPermission {
             rowDivider
-            permissionRow("授予辅助功能权限后，灵动岛才能替换系统提示。", open: adjustments.requestHUDReplacement)
+            permissionRow("快捷键需要辅助功能权限。", open: adjustments.requestHUDReplacement)
         }
         rowDivider
         settingRow("扩展屏上岛", description: "在扩展显示器顶部显示灵动岛。面板只在当前操作的屏幕展开。",
@@ -206,6 +238,11 @@ struct IslandSettingsView: View {
         rowDivider
         settingRow("在菜单栏显示图标", description: "隐藏后，可从灵动岛右键菜单或重新打开 LightIsland 进入设置。",
                    symbol: "menubar.rectangle", tint: .blue, isOn: $settings.showsMenuBarIcon)
+    }
+
+    private var menuStatusRows: some View {
+        settingRow("菜单栏三合一状态", description: "在菜单栏查看电池、Wi‑Fi 和内存压力。悬浮显示附近网络及应用内存占用。",
+                   symbol: "gauge.with.dots.needle.50percent", tint: .indigo, isOn: $settings.statusOverviewEnabled)
     }
 
     private var rowDivider: some View { Divider().padding(.leading, 62) }

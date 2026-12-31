@@ -58,12 +58,6 @@ final class AdjustmentKeyTap {
         CGEvent.tapEnable(tap: tap, enable: true)
     }
 
-    func requestAuthorization() {
-        refreshAuthorization()
-        guard !isActive else { return }
-        AccessibilityPermission.openSettings()
-    }
-
     func stop() {
         guard let tap else { return }
         CGEvent.tapEnable(tap: tap, enable: false)

@@ -1,0 +1,7 @@
+The LightIsland launchpad is based on QLaunch, from QLaunch-custom revision cd55378.
+https://github.com/liangcc999/QLaunch-custom
+https://github.com/qzrzz/QLaunch
+
+The QLaunch code and localization are licensed under GNU GPL version 3.
+LightIsland adapted the window lifecycle, settings, and storage and removed
+standalone QLaunch features on 2026-12-30. See LICENSE for the license terms.

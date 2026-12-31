@@ -35,6 +35,10 @@ ln -s Versions/Current/MediaRemoteAdapter "$FRAMEWORK/MediaRemoteAdapter"
 ln -s Versions/Current/Resources "$FRAMEWORK/Resources"
 cp "$VENDOR/bin/mediaremote-adapter.pl" "$APP/Contents/Resources/"
 cp "$VENDOR/LICENSE" "$APP/Contents/Resources/MediaRemoteAdapter-LICENSE.txt"
+cp "$ROOT/ThirdParty/BrightKeys/LICENSE" "$APP/Contents/Resources/BrightKeys-LICENSE.txt"
+cp "$ROOT/ThirdParty/QLaunch/LICENSE" "$APP/Contents/Resources/QLaunch-LICENSE.txt"
+cp "$ROOT/ThirdParty/QLaunch/NOTICE" "$APP/Contents/Resources/QLaunch-NOTICE.txt"
+cp -R "$ROOT/Resources/Launchpad" "$APP/Contents/Resources/Launchpad"
 ICONSET="$APP/Contents/Resources/AppIcon.iconset"
 rm -rf "$ICONSET"
 mkdir -p "$ICONSET"
@@ -48,8 +52,11 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 rm -rf "$ICONSET"
-xcrun swiftc -O -target arm64-apple-macosx14.0 "$ROOT"/Sources/*.swift -o "$APP/Contents/MacOS/MusicIsland" \
-  -framework AppKit -framework SwiftUI -framework Combine -framework AudioToolbox -framework CoreAudio -framework ApplicationServices
+xcrun swiftc -O -target arm64-apple-macosx14.0 \
+  "$ROOT"/Sources/*.swift "$ROOT"/Sources/Launchpad/*.swift "$ROOT"/Sources/Launchpad/Core/*.swift \
+  -o "$APP/Contents/MacOS/MusicIsland" \
+  -framework AppKit -framework SwiftUI -framework Combine -framework AudioToolbox -framework CoreAudio -framework ApplicationServices \
+  -framework Carbon -framework Metal -framework MetalKit -framework MetalPerformanceShaders
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict>
 <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
@@ -57,6 +64,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>MusicIsland</string><key>CFBundleIdentifier</key><string>org.musicisland.app</string>
 <key>CFBundleIconFile</key><string>AppIcon</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleShortVersionString</key><string>0.1.0</string><key>CFBundleVersion</key><string>1</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string><key>LSUIElement</key><true/>
+<key>NSLocationUsageDescription</key><string>LightIsland 使用此权限在菜单栏面板显示当前和附近的 Wi-Fi 网络名称。</string>
+<key>NSLocationWhenInUseUsageDescription</key><string>LightIsland 使用此权限在菜单栏面板显示当前和附近的 Wi-Fi 网络名称。</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST

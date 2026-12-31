@@ -1,0 +1,1892 @@
+import AppKit
+import Combine
+import Foundation
+import os
+
+private let layoutLogger = Logger(subsystem: "com.qzrzz.qlaunchpad", category: "layout")
+
+struct AppInfo: Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let url: URL
+    /// Pre-normalized once because icon cache lookups run for every visible item
+    /// on every frame.
+    let resourceSourcePath: String
+    let bundleIdentifier: String
+    /// Search metadata generated once while the application catalog is built.
+    /// Full pinyin and initials include polyphone variants so 音乐 matches
+    /// both `yy` / `yinyue` and the Unihan default `yl` / `yinle`.
+    let pinyin: PinyinSearchMetadata
+
+    init(
+        id: String,
+        name: String,
+        url: URL,
+        bundleIdentifier: String,
+        pinyin: PinyinSearchMetadata? = nil,
+        installedAt: Date? = nil,
+        lastUsedAt: Date? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.url = url
+        self.resourceSourcePath = url.standardizedFileURL.path
+        self.bundleIdentifier = bundleIdentifier
+        self.pinyin = pinyin ?? PinyinSearchMetadata.make(for: name)
+    }
+}
+
+enum QLaunchAppLauncher {
+    static func open(_ app: AppInfo) {
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        // Multiple copies can share a bundle identifier. Always launch the
+        // selected bundle instead of substituting another running copy.
+        configuration.allowsRunningApplicationSubstitution = false
+        NSWorkspace.shared.openApplication(
+            at: app.url,
+            configuration: configuration,
+            completionHandler: nil
+        )
+    }
+}
+
+enum LaunchpadItem: Identifiable, Hashable {
+    case app(AppInfo)
+    case folder(AppFolder)
+
+    var id: String {
+        switch self {
+        case .app(let app): app.id
+        case .folder(let folder): folder.id
+        }
+    }
+}
+
+enum AppScanner {
+    static var defaultRoots: [URL] {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return [
+            URL(fileURLWithPath: "/Applications"),
+            URL(fileURLWithPath: "/System/Applications"),
+            URL(fileURLWithPath: "/System/Applications/Utilities"),
+            home.appendingPathComponent("Applications")
+        ]
+    }
+
+    /// Real bundles for system apps whose `/Applications` entries are only
+    /// cryptex symlinks. Kept as a fallback when that front-door link is missing.
+    private static var implicitRoots: [URL] {
+        [
+            URL(fileURLWithPath: "/System/Cryptexes/App/System/Applications"),
+            URL(fileURLWithPath: "/System/Volumes/Preboot/Cryptexes/App/System/Applications")
+        ]
+    }
+
+    static func scan(additionalRoots: [URL] = []) -> [AppInfo] {
+        struct Candidate {
+            let url: URL
+            let bundleIdentifier: String
+            let displayName: String
+            let fileName: String
+        }
+
+        let appURLs = collectApplicationURLs(
+            from: defaultRoots + implicitRoots + additionalRoots
+        )
+
+        var candidates: [Candidate] = []
+        var seenPaths = Set<String>()
+
+        for url in appURLs {
+            let standardizedPath = url.standardizedFileURL.path
+            guard seenPaths.insert(standardizedPath).inserted else { continue }
+            guard let identity = bundleIdentity(at: url) else { continue }
+            // Skip background-only / agent helpers without a UI when possible.
+            if identity.isBackgroundOnly {
+                continue
+            }
+            candidates.append(
+                Candidate(
+                    url: url,
+                    bundleIdentifier: identity.identifier,
+                    displayName: identity.displayName,
+                    fileName: url.deletingPathExtension().lastPathComponent
+                )
+            )
+        }
+
+        let candidatesByIdentifier = Dictionary(grouping: candidates, by: \.bundleIdentifier)
+        let apps = candidates.map { candidate -> AppInfo in
+            let siblings = candidatesByIdentifier[candidate.bundleIdentifier] ?? [candidate]
+            let sameNameSiblings = siblings.filter { $0.displayName == candidate.displayName }
+            let useFileName = sameNameSiblings.count > 1
+                && Set(sameNameSiblings.map(\.fileName)).count > 1
+
+            // Keep the old bundle ID for the first path so existing hidden-app
+            // and folder preferences continue to resolve after an extra copy
+            // of the app is discovered.
+            let primaryPath = siblings.min {
+                $0.url.standardizedFileURL.path < $1.url.standardizedFileURL.path
+            }?.url.standardizedFileURL.path
+            let id: String
+            if siblings.count == 1 || candidate.url.standardizedFileURL.path == primaryPath {
+                id = candidate.bundleIdentifier
+            } else {
+                id = "\(candidate.bundleIdentifier)#\(candidate.url.standardizedFileURL.path)"
+            }
+
+            return AppInfo(
+                id: id,
+                name: useFileName ? candidate.fileName : candidate.displayName,
+                url: candidate.url,
+                bundleIdentifier: candidate.bundleIdentifier
+            )
+        }
+
+        return apps.sorted {
+            let nameOrder = $0.name.localizedCaseInsensitiveCompare($1.name)
+            if nameOrder != .orderedSame {
+                return nameOrder == .orderedAscending
+            }
+            return $0.url.path < $1.url.path
+        }
+    }
+
+    /// `FileManager.enumerator` does not yield symbolic-link packages, so
+    /// `/Applications/Safari.app` (a cryptex symlink) is invisible to it.
+    /// Walk with `contentsOfDirectory` and resolve `.app` links ourselves.
+    private static func collectApplicationURLs(from roots: [URL]) -> [URL] {
+        let fileManager = FileManager.default
+        var urls: [URL] = []
+        var seenDirectories = Set<String>()
+        var seenApps = Set<String>()
+        var stack: [URL] = []
+
+        for root in roots {
+            let resolved = root.resolvingSymlinksInPath().standardizedFileURL
+            guard fileManager.fileExists(atPath: resolved.path) else { continue }
+            if resolved.pathExtension == "app" {
+                if seenApps.insert(resolved.path).inserted {
+                    urls.append(resolved)
+                }
+            } else {
+                stack.append(resolved)
+            }
+        }
+
+        let keys: Set<URLResourceKey> = [
+            .isDirectoryKey, .isPackageKey, .isSymbolicLinkKey, .isHiddenKey
+        ]
+        while let directory = stack.popLast() {
+            let directoryPath = directory.standardizedFileURL.path
+            guard seenDirectories.insert(directoryPath).inserted else { continue }
+            // Do not pass `.skipsHiddenFiles`: `/Applications/Safari.app` is a
+            // cryptex symlink that reports `isHidden == true` and would be dropped.
+            guard let entries = try? fileManager.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: Array(keys),
+                options: []
+            ) else { continue }
+
+            for entry in entries {
+                let values = try? entry.resourceValues(forKeys: keys)
+                let isSymlink = values?.isSymbolicLink == true
+                let resolved = (isSymlink ? entry.resolvingSymlinksInPath() : entry)
+                    .standardizedFileURL
+                // Preserve the previous hidden-file behavior for ordinary
+                // bundles. Hidden symbolic-link apps are inspected because
+                // cryptex front doors such as Safari report themselves hidden.
+                if values?.isHidden == true, !isSymlink { continue }
+                if entry.pathExtension == "app" || resolved.pathExtension == "app" {
+                    if seenApps.insert(resolved.path).inserted {
+                        urls.append(resolved)
+                    }
+                    continue
+                }
+                if values?.isHidden == true { continue }
+                if isSymlink { continue }
+                if values?.isPackage == true { continue }
+                if values?.isDirectory == true {
+                    stack.append(resolved)
+                }
+            }
+        }
+        return urls
+    }
+
+    private static func bundleIdentity(at url: URL) -> (
+        identifier: String,
+        displayName: String,
+        isBackgroundOnly: Bool
+    )? {
+        let fileName = url.deletingPathExtension().lastPathComponent
+        if let bundle = Bundle(url: url), let identifier = bundle.bundleIdentifier {
+            let displayName = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+                ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String)
+                ?? fileName
+            let backgroundOnly = bundle.object(forInfoDictionaryKey: "LSBackgroundOnly") as? Bool ?? false
+            return (identifier, displayName, backgroundOnly)
+        }
+
+        // Cryptex / stub bundles sometimes fail `Bundle(url:)` even though
+        // Info.plist is readable after resolving the symlink.
+        let info = NSDictionary(contentsOf: url.appendingPathComponent("Contents/Info.plist"))
+        guard let identifier = info?["CFBundleIdentifier"] as? String,
+              !identifier.isEmpty else { return nil }
+        let displayName = (info?["CFBundleDisplayName"] as? String)
+            ?? (info?["CFBundleName"] as? String)
+            ?? fileName
+        let backgroundOnly: Bool
+        if let flag = info?["LSBackgroundOnly"] as? Bool {
+            backgroundOnly = flag
+        } else if let flag = info?["LSBackgroundOnly"] as? NSNumber {
+            backgroundOnly = flag.boolValue
+        } else {
+            backgroundOnly = false
+        }
+        return (identifier, displayName, backgroundOnly)
+    }
+}
+
+enum LaunchpadPresentation: Equatable {
+    case hidden
+    case presenting
+    case visible
+    case dismissing
+}
+
+/// Icon raster + Metal filter + residency profile for Launchpad sprites.
+enum IconRenderQuality: String, CaseIterable, Identifiable {
+    /// 4× float16 + binomial; full catalog resident for max smoothness.
+    case quality
+    /// 2× 8-bit sRGB; full catalog resident for smooth paging.
+    case performance
+    /// Same bake as performance, but page-window lazy load / prune for low RAM.
+    case lowMemory
+
+    var id: Self { self }
+
+    var title: String {
+        L10n.tr("renderQuality.\(rawValue).title")
+    }
+
+    var detail: String {
+        L10n.tr("renderQuality.\(rawValue).detail")
+    }
+
+    /// Source pixels per layout point when baking icon textures.
+    var rasterScale: CGFloat {
+        switch self {
+        case .quality: 4
+        case .performance, .lowMemory: 2
+        }
+    }
+
+    /// `true` when icons use the linear float16 bake path (quality only).
+    var usesLinearFloat16Textures: Bool {
+        switch self {
+        case .quality: true
+        case .performance, .lowMemory: false
+        }
+    }
+
+    /// `true` = page-window cache + async miss; `false` = full-catalog resident.
+    var usesLazyTextureLoading: Bool {
+        switch self {
+        case .quality, .performance: false
+        case .lowMemory: true
+        }
+    }
+
+    /// Fragment path: 1 = binomial (quality), 0 = bilinear (performance / low memory).
+    var shaderQualityMode: Float {
+        switch self {
+        case .quality: 1
+        case .performance, .lowMemory: 0
+        }
+    }
+
+    /// Quality keeps a float16 drawable. Performance and low memory present 8-bit Display P3.
+    var usesUnorm8Drawable: Bool {
+        switch self {
+        case .quality: false
+        case .performance, .lowMemory: true
+        }
+    }
+
+    /// Triple buffer for fluent animation; double buffer to drop one 4K surface.
+    var maximumDrawableCount: Int { self == .lowMemory ? 2 : 3 }
+
+    static let current: Self = .performance
+}
+
+enum LaunchpadAnimationStyle: String, CaseIterable, Identifiable {
+    case fly
+    case classic
+    case zoom
+    case fade
+    case none
+
+    static let current: Self = .fly
+
+    var id: Self { self }
+
+    var title: String {
+        L10n.tr("animation.\(rawValue)")
+    }
+
+    var duration: CFTimeInterval {
+        switch self {
+        case .fly: 1.2
+        case .classic: 0.33
+        case .zoom: 0.57
+        case .fade: 0.24
+        case .none: 0
+        }
+    }
+
+    var dismissalDuration: CFTimeInterval {
+        switch self {
+        case .fly: 0.48
+        case .classic: 0.26
+        case .zoom: 0.22
+        case .fade: 0.25
+        case .none: 0
+        }
+    }
+
+}
+
+enum GridNavigationDirection {
+    case left
+    case right
+    case up
+    case down
+}
+
+// MARK: - App store + paging
+
+@MainActor
+final class AppStore: ObservableObject {
+    @Published private(set) var apps: [AppInfo] = []
+    /// Stable-ID lookup used heavily by folder previews and texture planning.
+    /// `apps` is only replaced by catalog scans; reordering does not invalidate
+    /// the values stored here.
+    private var appsByID: [String: AppInfo] = [:]
+    @Published private(set) var filteredApps: [AppInfo] = []
+    @Published private(set) var launchpadItems: [LaunchpadItem] = []
+    @Published private(set) var folders: [AppFolder] = []
+    @Published private(set) var openedFolderID: String?
+    private(set) var lastClosedFolderPageOffset: Double?
+    @Published private(set) var isDraggingFolderApp = false
+    @Published private(set) var isFolderRemovalTargeted = false
+    @Published private(set) var isFolderTransitionActive = false
+    @Published private(set) var searchText = ""
+    @Published private(set) var isLoading = true
+    @Published private(set) var keyboardFocusID: String?
+    @Published private(set) var isKeyboardNavigationActive = false
+    @Published private(set) var hiddenAppIDs: Set<String>
+    @Published private(set) var customApplicationSourcePaths: [String]
+    @Published var showHiddenAppsInSearch: Bool {
+        didSet {
+            UserDefaults.standard.set(showHiddenAppsInSearch, forKey: LaunchpadPersistence.showHiddenAppsKey)
+            refreshFilteredApps(resetPage: true)
+            NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+        }
+    }
+    @Published var safeInsets: LaunchpadSafeInsets = .zero
+
+    /// Continuous page position (0 = first page). Driven by scroll + spring settle.
+    ///
+    /// Not `@Published`: Metal reads this every frame during a drag, and
+    /// publishing would rebuild the SwiftUI overlay on every pointer sample.
+    /// Integer page chrome observes `targetPage` / explicit `objectWillChange`.
+    var pageOffset: Double = 0
+
+    /// Target page used for snapping after a gesture ends.
+    @Published private(set) var targetPage: Double = 0
+
+    /// 0…1 presentation progress for window fade / content scale-in.
+    ///
+    /// Metal updates this once per display-link tick. SwiftUI does not render
+    /// from it, so publishing every change only invalidates all AppStore views
+    /// (and used to make PageIndicator rebuild the automatic layout each frame).
+    var presentationProgress: CGFloat = 0
+
+    @Published private(set) var presentation: LaunchpadPresentation = .hidden
+
+    /// Horizontal page velocity in pages/second (trackpad momentum).
+    private(set) var pageVelocity: Double = 0
+
+    /// `true` while the user is actively scrolling (finger / wheel phase).
+    @Published private(set) var isPageGestureActive = false
+
+    var pageCapacity: Int {
+        let preset = GridLayoutPreset.current
+        if openedFolderID != nil {
+            let cols = min(preset.columns, 7)
+            return cols * FolderCardMetrics.rowsForAllItems(
+                itemCount: openedFolder?.appIDs.count ?? 0, targetColumns: cols
+            )
+        }
+        return preset.columns * preset.exportedRows(itemCount: activeDisplayItems.count)
+    }
+
+    private var scrollAccumulated: Double = 0
+    private var lastScrollTime: CFTimeInterval = 0
+    /// Locked for the whole trackpad gesture so noisy Y samples cannot reverse X.
+    private var scrollAxis: PageScrollAxis = .undecided
+    private var scrollAxisAccumX: Double = 0
+    private var scrollAxisAccumY: Double = 0
+    /// After finger-up settle, leftover trackpad momentum must not start a new flip.
+    private var ignoreScrollMomentum = false
+    private var lastDiscreteWheelAcceptedAt: CFTimeInterval = -.infinity
+    private let discreteWheelCooldown: CFTimeInterval = 0.8
+    /// Un-rubber-banded page at mouse-down. Pointer X maps 1:1 onto this origin.
+    private var pagePanOrigin: Double = 0
+    /// The renderer owns adaptive infinite-canvas geometry. Keyboard navigation
+    /// reads its column count so row-major ordering stays aligned.
+    private var infiniteCanvasNavigationColumns = InfiniteCanvasMetrics.columns
+    /// Root-grid page captured when a folder opens, restored when it closes.
+    private var pageBeforeFolder: Double?
+    /// Root-grid page captured when search starts, restored when search clears.
+    private var pageBeforeSearch: Double?
+    private var scanTask: Task<Void, Never>?
+    private var layoutGeneration: UInt64 = 0
+    /// Bumped by import / external reload so Metal can drop an in-flight drag.
+    private(set) var dragGeneration: UInt64 = 0
+
+    private enum PageScrollAxis {
+        case undecided
+        case horizontal
+        case vertical
+    }
+
+    /// Points of scroll delta that equal one full page turn.
+    private let pageScrollUnit: Double = 320
+    private let scrollAxisLockPoints: Double = 8
+
+    private var itemOrderIDs: [String]
+    private static let preferenceDomain = Bundle.main.bundleIdentifier ?? "org.musicisland.app"
+
+    init() {
+        let layout = LaunchpadPreferenceStore.readLayout(domain: Self.preferenceDomain)
+        LaunchpadPreferenceStore.writeThroughToStandardDefaults(layout)
+        hiddenAppIDs = Set(layout.hiddenIDs)
+        itemOrderIDs = layout.itemOrder
+        folders = (try? LaunchpadPreferenceStore.decodeFolders(layout.foldersData)) ?? []
+        let defaults = UserDefaults.standard
+        customApplicationSourcePaths = defaults.stringArray(forKey: LaunchpadPersistence.customSourcesKey) ?? []
+        showHiddenAppsInSearch = defaults.bool(forKey: LaunchpadPersistence.showHiddenAppsKey)
+        // Restore cached catalog snapshot before building items so initial
+        // presentation does not see an empty catalog with only folders.
+        let cachedEntries = AppCatalogCacheStore.loadEntries()
+        if !cachedEntries.isEmpty {
+            let validApps: [AppInfo] = cachedEntries.compactMap { entry in
+                guard FileManager.default.fileExists(atPath: entry.path) else { return nil }
+                return AppInfo(
+                    id: entry.id,
+                    name: entry.name,
+                    url: URL(fileURLWithPath: entry.path),
+                    bundleIdentifier: entry.bundleIdentifier
+                )
+            }
+            if !validApps.isEmpty {
+                self.apps = validApps
+                self.appsByID = validApps.reduce(into: [:]) { index, app in
+                    index[app.id] = app
+                }
+            }
+        }
+
+        if !apps.isEmpty {
+            // A catalog cache can exist before the user has a saved layout.
+            reconcileLaunchpadItems(persist: false)
+            refreshFilteredApps(resetPage: false)
+        }
+    }
+
+    deinit {
+        scanTask?.cancel()
+    }
+
+    var pageCount: Int {
+        max(1, Int(ceil(Double(max(activeDisplayItems.count, 1)) / Double(pageCapacity))))
+    }
+
+    var currentPage: Int {
+        min(max(Int(pageOffset.rounded()), 0), max(pageCount - 1, 0))
+    }
+
+    var isSearching: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var isPresented: Bool {
+        presentation == .visible || presentation == .presenting
+    }
+
+    var focusedItem: LaunchpadItem? {
+        guard let keyboardFocusID else { return nil }
+        return activeDisplayItems.first { $0.id == keyboardFocusID }
+    }
+
+    var focusedApp: AppInfo? {
+        guard case .app(let app) = focusedItem else { return nil }
+        return app
+    }
+
+    var hiddenApps: [AppInfo] {
+        apps.filter { hiddenAppIDs.contains($0.id) }
+    }
+
+    var allowsUserLayoutEditing: Bool {
+        !isSearching
+    }
+
+    /// Top-level items shown by Launchpad. Search intentionally remains a flat
+    /// app list so a result can always be launched without opening a folder.
+    var displayItems: [LaunchpadItem] {
+        if isSearching {
+            return filteredApps.map(LaunchpadItem.app)
+        }
+        return launchpadItems
+    }
+
+    /// Items shown by the current Launchpad view. A folder is a page whose
+    /// contents use the same grid as the root view; it is not a separate panel.
+    var activeDisplayItems: [LaunchpadItem] {
+        guard let openedFolderID,
+              let folder = folder(withID: openedFolderID) else {
+            return displayItems
+        }
+        return folder.appIDs.compactMap { app(withID: $0).map(LaunchpadItem.app) }
+    }
+
+    var openedFolder: AppFolder? {
+        guard let openedFolderID else { return nil }
+        return folder(withID: openedFolderID)
+    }
+
+    /// Folder order as it appears in the root grid, used by context-menu
+    /// submenus so their order always matches the visible pages.
+    var orderedFolders: [AppFolder] {
+        launchpadItems.compactMap { item in
+            if case .folder(let folder) = item { return folder }
+            return nil
+        }
+    }
+
+    func app(withID id: String) -> AppInfo? {
+        appsByID[id]
+    }
+
+    func folder(withID id: String) -> AppFolder? {
+        folders.first { $0.id == id }
+    }
+
+    func folderContaining(appID: String) -> AppFolder? {
+        folders.first { $0.appIDs.contains(appID) }
+    }
+
+    func setFolderDragState(isDragging: Bool, removalTargeted: Bool = false) {
+        let targeted = isDragging && removalTargeted
+        guard isDraggingFolderApp != isDragging
+                || isFolderRemovalTargeted != targeted else { return }
+        isDraggingFolderApp = isDragging
+        isFolderRemovalTargeted = targeted
+    }
+
+    func setFolderTransitionActive(_ active: Bool) {
+        guard isFolderTransitionActive != active else { return }
+        isFolderTransitionActive = active
+    }
+
+    private var lastScanTime: Date?
+
+    func loadIfNeeded(minimumInterval: TimeInterval = 60) {
+        if let lastScanTime, Date().timeIntervalSince(lastScanTime) < minimumInterval {
+            return
+        }
+        load()
+    }
+
+    func load() {
+        // A detached scan cannot be stopped reliably once it has started.
+        // Ignore duplicate requests instead of allowing two filesystem scans
+        // to run at the same time. Import / external reload must not cancel
+        // or nil this task — they only bump `layoutGeneration`.
+        guard scanTask == nil else { return }
+
+        let isFirstScan = lastScanTime == nil
+        isLoading = true
+        let generationAtStart = layoutGeneration
+        let sourcePaths = customApplicationSourcePaths
+        let additionalRoots = sourcePaths.map { URL(fileURLWithPath: $0) }
+        scanTask = Task { @MainActor [weak self] in
+            let result = await Task.detached(priority: .utility) {
+                AppScanner.scan(additionalRoots: additionalRoots)
+            }.value
+            guard let self else { return }
+            if sourcePaths != customApplicationSourcePaths {
+                scanTask = nil
+                load()
+                return
+            }
+            lastScanTime = Date()
+            let catalogChanged = apps != result
+            let shouldSaveCache = catalogChanged || !FileManager.default.fileExists(atPath: AppCatalogCacheStore.cacheFileURL.path)
+            if shouldSaveCache {
+                let entries = result.map { app in
+                    CachedAppEntry(
+                        id: app.id,
+                        name: app.name,
+                        path: app.url.standardizedFileURL.path,
+                        bundleIdentifier: app.bundleIdentifier
+                    )
+                }
+                AppCatalogCacheStore.saveEntries(entries)
+            }
+            let persistedLayoutChanged = layoutGeneration != generationAtStart
+            if catalogChanged {
+                apps = result
+                appsByID = result.reduce(into: [:]) { index, app in
+                    index[app.id] = app
+                }
+            }
+            if isFirstScan || persistedLayoutChanged {
+                // The cache may omit apps from a saved folder. Reconcile the
+                // original layout against the full scan before persisting it.
+                adoptPersistedLayout()
+            }
+            if isFirstScan || catalogChanged || persistedLayoutChanged {
+                reconcileLaunchpadItems()
+                // A scan also runs when the Launchpad is shown again. Keep the
+                // current page while refreshing the catalog; the non-reset path
+                // still clamps it if the refreshed catalog has fewer pages.
+                refreshFilteredApps(resetPage: false)
+            }
+            isLoading = false
+            scanTask = nil
+            NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+        }
+    }
+
+    /// Wait for the first catalog. A later rescan does not block presentation.
+    func waitUntilLoaded() async {
+        if !apps.isEmpty { return }
+        if let scanTask {
+            await scanTask.value
+            return
+        }
+        if !isLoading { return }
+        load()
+        await scanTask?.value
+    }
+
+    var layoutBackupDirectory: URL {
+        LaunchpadPreferenceStore.layoutSupportDirectory
+    }
+
+    func exportLayout(includeCatalog: Bool = true, includePaths: Bool = true) -> LaunchpadLayoutDocument {
+        let idMap = Self.buildSanitizedIDMap(for: apps, includePaths: includePaths)
+        let sanitize: (String) -> String = { id in
+            Self.sanitizeID(id, idMap: idMap, includePaths: includePaths)
+        }
+
+        let folderByID = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0) })
+        var seen = Set<String>()
+        var items: [LaunchpadLayoutItem] = []
+        for id in itemOrderIDs {
+            guard seen.insert(id).inserted else { continue }
+            if let folder = folderByID[id] {
+                items.append(.folder(id: folder.id, name: folder.name, apps: folder.appIDs.map(sanitize)))
+            } else {
+                items.append(.app(id: sanitize(id)))
+            }
+        }
+        for folder in folders where seen.insert(folder.id).inserted {
+            items.append(.folder(id: folder.id, name: folder.name, apps: folder.appIDs.map(sanitize)))
+        }
+        let catalog: [LaunchpadLayoutCatalogEntry]? = includeCatalog
+            ? apps.map { app in
+                LaunchpadLayoutCatalogEntry(
+                    id: sanitize(app.id),
+                    bundleIdentifier: app.bundleIdentifier,
+                    name: app.name,
+                    path: includePaths ? app.url.standardizedFileURL.path : nil
+                )
+            }
+            : nil
+        let preset = GridLayoutPreset.current
+        let exportedRows = preset.exportedRows(itemCount: items.count)
+        return LaunchpadLayoutDocument(
+            exportedAt: Date(),
+            appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+            grid: LaunchpadLayoutGrid(
+                preset: preset.rawValue,
+                columns: preset.columns,
+                rows: exportedRows,
+                pageCapacity: preset.columns * exportedRows
+            ),
+            items: items,
+            hidden: hiddenAppIDs.map(sanitize).sorted(),
+            catalog: catalog
+        )
+    }
+
+    private static func buildSanitizedIDMap(for apps: [AppInfo], includePaths: Bool) -> [String: String] {
+        guard !includePaths else { return [:] }
+        var map: [String: String] = [:]
+        var usedIDs = Set<String>()
+        for app in apps where !app.id.contains("#") {
+            usedIDs.insert(app.id)
+        }
+        for app in apps {
+            guard let hash = app.id.firstIndex(of: "#") else {
+                map[app.id] = app.id
+                continue
+            }
+            let bundle = String(app.id[..<hash])
+            let path = String(app.id[app.id.index(after: hash)...])
+            let fileName = URL(fileURLWithPath: path).lastPathComponent
+            var candidate = "\(bundle)#\(fileName)"
+            if usedIDs.contains(candidate) {
+                var index = 2
+                while usedIDs.contains("\(bundle)#\(fileName)#\(index)") {
+                    index += 1
+                }
+                candidate = "\(bundle)#\(fileName)#\(index)"
+            }
+            usedIDs.insert(candidate)
+            map[app.id] = candidate
+        }
+        return map
+    }
+
+    private static func sanitizeID(_ id: String, idMap: [String: String], includePaths: Bool) -> String {
+        guard !includePaths else { return id }
+        if let mapped = idMap[id] { return mapped }
+        guard let hash = id.firstIndex(of: "#") else { return id }
+        let bundle = String(id[..<hash])
+        let path = String(id[id.index(after: hash)...])
+        let fileName = URL(fileURLWithPath: path).lastPathComponent
+        return "\(bundle)#\(fileName)"
+    }
+
+    func applyLayout(
+        _ document: LaunchpadLayoutDocument,
+        mode: LaunchpadLayoutImportMode
+    ) throws -> LaunchpadLayoutReport {
+        guard !isLoading, !apps.isEmpty else {
+            throw LaunchpadLayoutError.malformed("application catalog is empty")
+        }
+        let (applied, report) = try LaunchpadLayoutImporter.apply(
+            document: document,
+            mode: mode,
+            strict: false,
+            scanned: knownApps(),
+            currentHidden: hiddenAppIDs
+        )
+        let foldersData = try LaunchpadPreferenceStore.encodeFolders(applied.folders)
+        try LaunchpadPreferenceStore.writeLayoutBackup(document: exportLayout())
+        guard LaunchpadPreferenceStore.writeLayout(
+            domain: Self.preferenceDomain,
+            LaunchpadPersistedLayout(
+                itemOrder: applied.order,
+                foldersData: foldersData,
+                hiddenIDs: Array(applied.hidden)
+            )
+        ) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        folders = applied.folders
+        itemOrderIDs = applied.order
+        hiddenAppIDs = applied.hidden
+        rebuildLaunchpadItems()
+        cancelActiveDrag()
+        layoutGeneration += 1
+        if let openedFolderID, folder(withID: openedFolderID) == nil {
+            exitFolder()
+        }
+        refreshFilteredApps(resetPage: false)
+        layoutLogger.info(
+            "layout.import imported=\(report.importedRootItems) folders=\(report.importedFolders) skipped=\(report.skippedUnknown.count)"
+        )
+        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+        return report
+    }
+
+    func updateSearch(_ text: String) {
+        let willSearch = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        // Capture before `searchText` changes — `currentPage` is then clamped
+        // to the result list, which starts at page 0.
+        if !isSearching && willSearch {
+            pageBeforeSearch = Double(currentPage)
+        }
+        searchText = text
+        isKeyboardNavigationActive = false
+        if !willSearch, pageBeforeSearch != nil {
+            refreshFilteredApps(resetPage: false)
+            restorePageAfterSearch()
+        } else {
+            refreshFilteredApps(resetPage: true)
+        }
+    }
+
+    private func restorePageAfterSearch() {
+        let saved = pageBeforeSearch
+        pageBeforeSearch = nil
+        pageVelocity = 0
+        resetPageScrollGesture()
+        let lastPage = Double(max(pageCount - 1, 0))
+        let page = min(max(saved ?? 0, 0), lastPage)
+        pageOffset = page
+        targetPage = page
+        ensureKeyboardFocus(onPage: currentPage)
+    }
+
+    func enterFolder(_ folderID: String) {
+        guard folder(withID: folderID) != nil else { return }
+        // Capture before `openedFolderID` changes — `currentPage` is clamped
+        // to the folder's page count once the folder is open.
+        if openedFolderID == nil {
+            pageBeforeFolder = Double(currentPage)
+        }
+        lastClosedFolderPageOffset = nil
+        if !isSearching, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            isFolderTransitionActive = true
+        }
+        openedFolderID = folderID
+        pageBeforeSearch = nil
+        searchText = ""
+        refreshFilteredApps(resetPage: true)
+        pageOffset = 0
+        targetPage = 0
+        pageVelocity = 0
+        resetPageScrollGesture()
+        keyboardFocusID = activeDisplayItems.compactMap { item in
+            if case .app(let app) = item { return app }
+            return nil
+        }.first?.id
+        isKeyboardNavigationActive = false
+        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+    }
+
+    func renameFolder(_ folderID: String, to name: String) {
+        guard let index = folders.firstIndex(where: { $0.id == folderID }) else { return }
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedName = trimmedName.isEmpty ? L10n.tr("launchpad.folder") : trimmedName
+        guard folders[index].name != normalizedName else { return }
+
+        folders[index].name = normalizedName
+        persistFolders()
+        reconcileLaunchpadItems()
+        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+    }
+
+    func exitFolder() {
+        guard leaveOpenedFolder() != nil else { return }
+        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+    }
+
+    /// Close the open folder and put the root grid back on the page it left.
+    @discardableResult
+    private func leaveOpenedFolder() -> String? {
+        guard let folderID = openedFolderID else { return nil }
+        lastClosedFolderPageOffset = pageOffset
+        if !isSearching, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            isFolderTransitionActive = true
+        }
+        openedFolderID = nil
+        isDraggingFolderApp = false
+        isFolderRemovalTargeted = false
+        restoreRootPageAfterFolder()
+        resetPageScrollGesture()
+        ensureKeyboardFocus(onPage: currentPage)
+        isKeyboardNavigationActive = false
+        return folderID
+    }
+
+    private func restoreRootPageAfterFolder() {
+        let saved = pageBeforeFolder
+        pageBeforeFolder = nil
+        pageVelocity = 0
+        let lastPage = Double(max(pageCount - 1, 0))
+        let page = min(max(saved ?? 0, 0), lastPage)
+        pageOffset = page
+        targetPage = page
+    }
+
+    func applyGridLayoutChange() {
+        pageOffset = 0
+        targetPage = 0
+        pageVelocity = 0
+        resetPageScrollGesture()
+        keyboardFocusID = nil
+        isKeyboardNavigationActive = false
+        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+    }
+
+    func hide(_ app: AppInfo) {
+        guard hiddenAppIDs.insert(app.id).inserted else { return }
+        persistHiddenApps()
+        reconcileLaunchpadItems()
+        refreshFilteredApps(resetPage: false)
+        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+    }
+
+    func unhide(_ app: AppInfo) {
+        guard hiddenAppIDs.remove(app.id) != nil else { return }
+        persistHiddenApps()
+        reconcileLaunchpadItems()
+        refreshFilteredApps(resetPage: false)
+        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+    }
+
+    func addApplicationSource(_ url: URL) {
+        let path = url.standardizedFileURL.path
+        let defaultPaths = Set(AppScanner.defaultRoots.map(\.standardizedFileURL.path))
+        guard !defaultPaths.contains(path) else { return }
+        guard !customApplicationSourcePaths.contains(path) else { return }
+        customApplicationSourcePaths.append(path)
+        persistApplicationSources()
+        load()
+    }
+
+    func removeApplicationSource(at offsets: IndexSet) {
+        for index in offsets.sorted(by: >) where customApplicationSourcePaths.indices.contains(index) {
+            customApplicationSourcePaths.remove(at: index)
+        }
+        persistApplicationSources()
+        load()
+    }
+
+    // MARK: Keyboard focus
+
+    func setInfiniteCanvasNavigationColumns(_ columns: Int) {
+        infiniteCanvasNavigationColumns = max(columns, 1)
+    }
+
+    func focusApp(id: String) {
+        guard activeDisplayItems.contains(where: { $0.id == id }) else { return }
+        keyboardFocusID = id
+        isKeyboardNavigationActive = false
+        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+    }
+
+    func focusFirstAppOnCurrentPage() {
+        let items = activeDisplayItems
+        guard !items.isEmpty else {
+            keyboardFocusID = nil
+            return
+        }
+        let start = min(currentPage * pageCapacity, items.count - 1)
+        keyboardFocusID = items[start].id
+        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+    }
+
+    func moveKeyboardFocus(_ direction: GridNavigationDirection) {
+        let items = activeDisplayItems
+        guard !items.isEmpty else {
+            keyboardFocusID = nil
+            isKeyboardNavigationActive = false
+            return
+        }
+
+        // A page gesture can finish visually before the page-settle callback
+        // updates the focus item. Do not let an arrow key move that stale item
+        // on the previous page; switch the focus to the page now on screen
+        // first, and consume this key press.
+        let displayedPage = currentPage
+        let focusIsOnDisplayedPage = keyboardFocusID.flatMap { id in
+            items.firstIndex { $0.id == id }
+        }.map { $0 / pageCapacity == displayedPage } ?? false
+        if isKeyboardNavigationActive && !focusIsOnDisplayedPage {
+            let start = min(displayedPage * pageCapacity, items.count - 1)
+            keyboardFocusID = items[start].id
+            NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+            return
+        }
+
+        // The first arrow key reveals the current-page focus without moving it.
+        // Until then the implicit candidate remains invisible.
+        if !isKeyboardNavigationActive {
+            isKeyboardNavigationActive = true
+            let start = min(currentPage * pageCapacity, items.count - 1)
+            keyboardFocusID = items[start].id
+            NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+            return
+        }
+
+        // Always navigate from the page currently shown on screen. A page can
+        // be changed by a trackpad/mouse gesture while the old keyboard focus
+        // is still settling; using the focus item's page here would make the
+        // next arrow key operate on the page that is no longer visible.
+        let page = currentPage
+        let pageStart = page * pageCapacity
+        let fallback = min(pageStart, items.count - 1)
+        let current = keyboardFocusID.flatMap { id in
+            items.firstIndex { $0.id == id }
+        }.flatMap { index in
+            index / pageCapacity == page ? index : nil
+        } ?? fallback
+        let pageEnd = min(pageStart + pageCapacity, items.count)
+        let local = current - pageStart
+        if GridLayoutPreset.current.isInfiniteCanvas, openedFolderID == nil {
+            let columns = infiniteCanvasNavigationColumns
+            let row = local / columns
+            let column = local % columns
+            var destination = current
+            switch direction {
+            case .left where column > 0:
+                destination = current - 1
+            case .right where column + 1 < columns && current + 1 < pageEnd:
+                destination = current + 1
+            case .up where row > 0:
+                destination = current - columns
+            case .down where current + columns < pageEnd:
+                destination = current + columns
+            default:
+                break
+            }
+            keyboardFocusID = items[destination].id
+            NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+            return
+        }
+        let navigationColumns = if openedFolderID != nil {
+            min(GridLayoutPreset.current.columns, 7)
+        } else if GridLayoutPreset.current.isInfiniteCanvas {
+            InfiniteCanvasMetrics.columns
+        } else {
+            GridMetrics.columns
+        }
+        let row = local / navigationColumns
+        let column = local % navigationColumns
+        var destination = current
+
+        switch direction {
+        case .left:
+            if column > 0 {
+                destination = current - 1
+            } else if page > 0 {
+                let previousStart = (page - 1) * pageCapacity
+                let previousEnd = min(previousStart + pageCapacity, items.count)
+                destination = min(previousStart + row * navigationColumns + navigationColumns - 1,
+                                  previousEnd - 1)
+            }
+        case .right:
+            if column + 1 < navigationColumns, current + 1 < pageEnd {
+                destination = current + 1
+            } else if page + 1 < pageCount {
+                let nextStart = (page + 1) * pageCapacity
+                destination = min(nextStart + row * navigationColumns, items.count - 1)
+            }
+        case .up:
+            if row > 0 {
+                destination = current - navigationColumns
+            }
+        case .down:
+            if current + navigationColumns < pageEnd {
+                destination = current + navigationColumns
+            }
+        }
+
+        keyboardFocusID = items[destination].id
+        let destinationPage = destination / pageCapacity
+        if destinationPage != currentPage {
+            goToPage(destinationPage)
+        } else {
+            NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+        }
+    }
+
+    // MARK: Paging
+
+    /// Discrete page step (keyboard / indicator).
+    /// Logical offset updates immediately; Metal springs the visual position.
+    func goToPage(_ page: Int, animated: Bool = true) {
+        let clamped = min(max(page, 0), pageCount - 1)
+        targetPage = Double(clamped)
+        pageVelocity = 0
+        resetPageScrollGesture()
+        pageOffset = targetPage
+        ensureKeyboardFocus(onPage: clamped)
+        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+    }
+
+    /// Pick a page from a click or scrub in view coordinates.
+    @discardableResult
+    func selectPage(
+        at point: NSPoint,
+        in bounds: NSRect,
+        scrubbing: Bool = false,
+        flipped: Bool = false
+    ) -> Bool {
+        guard LaunchpadPageIndicatorHitArea.isEnabled(
+            pageCount: pageCount,
+            isSearching: isSearching
+        ) else { return false }
+        let cardMetrics: FolderCardMetrics? = openedFolderID != nil ? FolderCardMetrics(
+            boundsSize: bounds.size,
+            safeInsets: safeInsets,
+            itemCount: activeDisplayItems.count
+        ) : nil
+        guard let page = LaunchpadPageIndicatorHitArea.pageIndex(
+            at: point,
+            in: bounds,
+            pageCount: pageCount,
+            currentPage: currentPage,
+            safeInsets: safeInsets,
+            cardMetrics: cardMetrics,
+            requireHitPad: !scrubbing,
+            flipped: flipped
+        ) else { return false }
+        if page == currentPage { return true }
+        goToPage(page)
+        return true
+    }
+
+    func movePage(byPages delta: Int) {
+        goToPage(currentPage + delta)
+    }
+
+    // MARK: Mouse drag pan (empty area)
+
+    /// Begin a click-drag page pan on empty background.
+    func beginPagePan() {
+        isKeyboardNavigationActive = false
+        ignoreScrollMomentum = false
+        isPageGestureActive = true
+        pageVelocity = 0
+        lastScrollTime = CACurrentMediaTime()
+        scrollAccumulated = 0
+        scrollAxis = .undecided
+        scrollAxisAccumX = 0
+        scrollAxisAccumY = 0
+        pagePanOrigin = pageOffset
+        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+    }
+
+    /// Map a 1:1 pointer translation onto the page (same rubber-band as scroll).
+    /// `translationPages` is `(startX - currentX) / width`; positive → next page.
+    func updatePagePan(translationPages: Double) {
+        let now = CACurrentMediaTime()
+        let dt = now - lastScrollTime
+        let proposed = pagePanOrigin + translationPages
+        let previousPage = currentPage
+        let newOffset = clampedPageOffset(proposed)
+        let moved = newOffset - pageOffset
+        pageOffset = newOffset
+        isPageGestureActive = true
+        scrollAccumulated = translationPages
+
+        // Skip velocity on duplicate same-frame samples (mouse event + display link).
+        if dt >= 1.0 / 240.0 {
+            lastScrollTime = now
+            let clampedDt = min(dt, 1.0 / 20.0)
+            let instant = moved / clampedDt
+            pageVelocity = pageVelocity * 0.25 + instant * 0.75
+        }
+
+        if currentPage != previousPage {
+            objectWillChange.send()
+        }
+    }
+
+    /// End pan and snap to a page (velocity-biased, mouse-drag thresholds).
+    func endPagePan() {
+        isPageGestureActive = false
+        settleMousePagePan(withVelocity: pageVelocity)
+    }
+
+    /// Continuous trackpad / mouse-wheel paging with phase awareness.
+    func handleScroll(
+        deltaX: CGFloat,
+        deltaY: CGFloat,
+        phase: NSEvent.Phase,
+        momentumPhase: NSEvent.Phase,
+        isPrecise: Bool
+    ) {
+        if isKeyboardNavigationActive {
+            isKeyboardNavigationActive = false
+        }
+
+        let began = phase.contains(.began)
+        let ended = phase.contains(.ended) || phase.contains(.cancelled)
+        let inMomentum = momentumPhase.contains(.began) || momentumPhase.contains(.changed)
+        let momentumEnded = momentumPhase.contains(.ended) || momentumPhase.contains(.cancelled)
+
+        let isDiscreteWheel = LaunchpadPageSnap.isDiscreteWheel(
+            isPrecise: isPrecise,
+            phaseIsEmpty: phase.isEmpty,
+            momentumPhaseIsEmpty: momentumPhase.isEmpty
+        )
+        if isDiscreteWheel {
+            guard let pageDelta = LaunchpadPageSnap.mouseWheelPageDelta(
+                deltaX: Double(deltaX),
+                deltaY: Double(deltaY)
+            ) else { return }
+
+            if isPrecise {
+                let now = CACurrentMediaTime()
+                guard LaunchpadPageSnap.acceptsDiscreteWheel(
+                    now: now,
+                    lastAcceptedAt: lastDiscreteWheelAcceptedAt,
+                    cooldown: discreteWheelCooldown
+                ) else {
+                    return
+                }
+                lastDiscreteWheelAcceptedAt = now
+            } else {
+                lastDiscreteWheelAcceptedAt = -.infinity
+            }
+
+            let target = LaunchpadPageSnap.discreteTargetPage(
+                currentPage: pageOffset,
+                pageDelta: pageDelta,
+                pageCount: pageCount,
+                loopPages: false
+            )
+            resetPageScrollGesture()
+            applySettledPage(target)
+            return
+        }
+
+        if began {
+            lastDiscreteWheelAcceptedAt = -.infinity
+            ignoreScrollMomentum = false
+            isPageGestureActive = true
+            scrollAccumulated = 0
+            pageVelocity = 0
+            scrollAxis = .undecided
+            scrollAxisAccumX = 0
+            scrollAxisAccumY = 0
+            lastScrollTime = CACurrentMediaTime()
+        }
+
+        // Finger-up already snapped. AppKit still sends a decaying momentum
+        // stream — applying it starts another flip from between two pages.
+        if ignoreScrollMomentum && !began {
+            return
+        }
+
+        // Lock axis once, then ignore the other axis for the rest of the gesture.
+        // Per-event "whichever is larger" lets vertical noise reverse paging.
+        let axisBefore = scrollAxis
+        scrollAxisAccumX += Double(deltaX)
+        scrollAxisAccumY += Double(deltaY)
+        if scrollAxis == .undecided {
+            let absX = abs(scrollAxisAccumX)
+            let absY = abs(scrollAxisAccumY)
+            if absX >= scrollAxisLockPoints || absY >= scrollAxisLockPoints {
+                if absX >= absY * 1.2 {
+                    scrollAxis = .horizontal
+                } else if absY >= absX * 1.2 {
+                    scrollAxis = .vertical
+                }
+            }
+        }
+
+        let justLocked = axisBefore == .undecided && scrollAxis != .undecided
+        let trackedDelta: Double
+        switch scrollAxis {
+        case .undecided:
+            trackedDelta = 0
+        case .horizontal:
+            trackedDelta = justLocked ? scrollAxisAccumX : Double(deltaX)
+        case .vertical:
+            trackedDelta = justLocked ? scrollAxisAccumY : Double(deltaY)
+        }
+
+        let now = CACurrentMediaTime()
+        let dt = max(1.0 / 240.0, min(now - lastScrollTime, 1.0 / 20.0))
+        if began && abs(trackedDelta) <= 0.01 {
+            lastScrollTime = now
+        }
+
+        if isPageGestureActive, abs(trackedDelta) > 0.01 {
+            lastScrollTime = now
+            let pageDelta = -trackedDelta / pageScrollUnit
+            applyLivePageDelta(pageDelta)
+            let instant = pageDelta / dt
+            pageVelocity = pageVelocity * 0.55 + instant * 0.45
+            if targetPage != pageOffset {
+                targetPage = pageOffset
+            }
+        }
+
+        // Snap as soon as the finger lifts. Waiting for momentum parks the
+        // grid between pages, then the inertia burst flips through them.
+        if ended && !inMomentum {
+            ignoreScrollMomentum = true
+            settlePage(withVelocity: pageVelocity)
+            return
+        }
+
+        if momentumEnded {
+            ignoreScrollMomentum = true
+            settlePage(withVelocity: pageVelocity)
+        }
+    }
+
+    private func applyLivePageDelta(_ pageDelta: Double) {
+        pageOffset = clampedPageOffset(pageOffset + pageDelta)
+        scrollAccumulated += pageDelta
+    }
+
+    private func resetPageScrollGesture() {
+        if isPageGestureActive {
+            isPageGestureActive = false
+        }
+        scrollAccumulated = 0
+        scrollAxis = .undecided
+        scrollAxisAccumX = 0
+        scrollAxisAccumY = 0
+    }
+
+    /// Snap to nearest page, biased by flick velocity (Launchpad-style).
+    /// Logical `pageOffset` jumps to the target; the Metal layer springs visually.
+    func settlePage(withVelocity velocity: Double = 0) {
+        let minPage = 0.0
+        let maxPage = Double(max(pageCount - 1, 0))
+        var page = pageOffset
+
+        // Flick threshold ≈ 0.85 pages/sec.
+        if velocity > LaunchpadPageSnap.trackpadFlickThreshold {
+            page = floor(pageOffset + 0.08) + 1
+        } else if velocity < -LaunchpadPageSnap.trackpadFlickThreshold {
+            page = ceil(pageOffset - 0.08) - 1
+        } else {
+            page = pageOffset.rounded()
+        }
+
+        applySettledPage(min(max(page, minPage), maxPage))
+    }
+
+    /// Mouse empty-area pan: lower commit / flick thresholds than trackpad.
+    private func settleMousePagePan(withVelocity velocity: Double) {
+        applySettledPage(
+            LaunchpadPageSnap.settledPage(
+                offset: pageOffset,
+                origin: pagePanOrigin,
+                velocity: velocity,
+                pageCount: pageCount,
+                flickThreshold: LaunchpadPageSnap.mouseFlickThreshold,
+                commitThreshold: LaunchpadPageSnap.mouseCommitThreshold
+            )
+        )
+    }
+
+    private func applySettledPage(_ page: Double) {
+        if targetPage != page {
+            targetPage = page
+        }
+        pageOffset = page
+        pageVelocity = 0
+        resetPageScrollGesture()
+        ensureKeyboardFocus(onPage: Int(targetPage))
+        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+    }
+
+    /// Legacy helper used by metal settle timer fallback.
+    func settlePage() {
+        settlePage(withVelocity: pageVelocity)
+    }
+
+    func movePage(by delta: Double) {
+        let minPage = 0.0
+        let maxPage = Double(max(pageCount - 1, 0))
+        pageOffset = min(max(pageOffset + delta, minPage - 0.15), maxPage + 0.15)
+        targetPage = pageOffset
+        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+    }
+
+    private func rubberBand(_ overflow: Double) -> Double {
+        // Classic rubber-band: diminishing return past the edge.
+        let c = 0.55
+        return (1 - 1 / (overflow * c + 1)) * 0.35
+    }
+
+    private func clampedPageOffset(_ proposed: Double) -> Double {
+        let minPage = 0.0
+        let maxPage = Double(max(pageCount - 1, 0))
+        if proposed < minPage {
+            return minPage - rubberBand(minPage - proposed)
+        }
+        if proposed > maxPage {
+            return maxPage + rubberBand(proposed - maxPage)
+        }
+        return proposed
+    }
+
+    private func ensureKeyboardFocus(onPage page: Int) {
+        let items = activeDisplayItems
+        guard !items.isEmpty else {
+            keyboardFocusID = nil
+            return
+        }
+        if let id = keyboardFocusID,
+           let index = items.firstIndex(where: { $0.id == id }),
+           index / pageCapacity == page {
+            return
+        }
+        let start = min(page * pageCapacity, items.count - 1)
+        keyboardFocusID = items[start].id
+    }
+
+    // MARK: Reorder
+
+    func moveItem(from source: Int, to destination: Int) {
+        guard allowsUserLayoutEditing,
+              launchpadItems.indices.contains(source),
+              launchpadItems.indices.contains(destination),
+              source != destination else {
+            return
+        }
+
+        var ids = launchpadItems.map(\.id)
+        let item = ids.remove(at: source)
+        ids.insert(item, at: min(destination, ids.endIndex))
+        itemOrderIDs = ids
+        persistItemOrder()
+        reconcileLaunchpadItems()
+        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+    }
+
+    /// Move a selection as one ordered block. The destination is an index in
+    /// the current list, including the selected items.
+    func moveItems(_ selectedIDs: Set<String>, to destination: Int, folderID: String?) {
+        guard allowsUserLayoutEditing, !selectedIDs.isEmpty else { return }
+        if let folderID {
+            guard let index = folders.firstIndex(where: { $0.id == folderID }) else { return }
+            let ids = folders[index].appIDs
+            guard ids.contains(where: { selectedIDs.contains($0) }) else { return }
+            let block = ids.filter { selectedIDs.contains($0) }
+            var remaining = ids.filter { !selectedIDs.contains($0) }
+            let insertion = max(0, min(destination - ids.prefix(destination).filter { selectedIDs.contains($0) }.count, remaining.count))
+            remaining.insert(contentsOf: block, at: insertion)
+            guard remaining != ids else { return }
+            folders[index].appIDs = remaining
+            persistFolders()
+        } else {
+            let ids = launchpadItems.map(\.id)
+            guard ids.contains(where: { selectedIDs.contains($0) }) else { return }
+            let block = ids.filter { selectedIDs.contains($0) }
+            var remaining = ids.filter { !selectedIDs.contains($0) }
+            let insertion = max(0, min(destination - ids.prefix(destination).filter { selectedIDs.contains($0) }.count, remaining.count))
+            remaining.insert(contentsOf: block, at: insertion)
+            guard remaining != ids else { return }
+            itemOrderIDs = remaining
+            persistItemOrder()
+        }
+        reconcileLaunchpadItems()
+        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+    }
+
+    func moveApps(_ appIDs: [String], toFolder targetID: String) {
+        guard allowsUserLayoutEditing,
+              let target = folders.first(where: { $0.id == targetID }) else { return }
+        let moving = appIDs.filter { app(withID: $0) != nil && !target.appIDs.contains($0) }
+        guard !moving.isEmpty else { return }
+        let movingSet = Set(moving)
+        for index in folders.indices {
+            folders[index].appIDs.removeAll { movingSet.contains($0) }
+        }
+        let emptied = Set(folders.filter(\.appIDs.isEmpty).map(\.id))
+        folders.removeAll { emptied.contains($0.id) }
+        itemOrderIDs.removeAll { movingSet.contains($0) || emptied.contains($0) }
+        guard let targetIndex = folders.firstIndex(where: { $0.id == targetID }) else { return }
+        folders[targetIndex].appIDs.append(contentsOf: moving)
+        if let openedFolderID, emptied.contains(openedFolderID) { leaveOpenedFolder() }
+        persistFolders()
+        persistItemOrder()
+        reconcileLaunchpadItems()
+        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+    }
+
+    @discardableResult
+    func createFolder(with selectedAppIDs: [String]) -> AppFolder? {
+        guard allowsUserLayoutEditing, !isSearching, openedFolderID == nil,
+              selectedAppIDs.count >= 2 else { return nil }
+        let selected = Set(selectedAppIDs)
+        let ordered = launchpadItems.compactMap { item -> String? in
+            if case .app = item, selected.contains(item.id) { return item.id }
+            return nil
+        }
+        guard ordered.count >= 2, ordered.count == selected.count else { return nil }
+        let firstIndex = launchpadItems.firstIndex(where: { selected.contains($0.id) }) ?? 0
+        let folder = AppFolder(name: L10n.tr("launchpad.folder"), appIDs: ordered)
+        folders.append(folder)
+        itemOrderIDs = launchpadItems.map(\.id).filter { !selected.contains($0) }
+        itemOrderIDs.insert(folder.id, at: min(firstIndex, itemOrderIDs.count))
+        persistFolders()
+        persistItemOrder()
+        reconcileLaunchpadItems()
+        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+        return folder
+    }
+
+    func moveAppInsideFolder(folderID: String, from source: Int, to destination: Int) {
+        guard allowsUserLayoutEditing,
+              let folderIndex = folders.firstIndex(where: { $0.id == folderID }),
+              folders[folderIndex].appIDs.indices.contains(source),
+              folders[folderIndex].appIDs.indices.contains(destination),
+              source != destination else { return }
+
+        let appID = folders[folderIndex].appIDs.remove(at: source)
+        folders[folderIndex].appIDs.insert(appID, at: destination)
+        persistFolders()
+        reconcileLaunchpadItems()
+        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+    }
+
+    /// Merge the source folder into the target. The target remains the owning
+    /// folder and keeps its root-grid position and name.
+    @discardableResult
+    func mergeFolder(sourceID: String, into targetID: String) -> Bool {
+        guard allowsUserLayoutEditing,
+              sourceID != targetID,
+              let source = folders.first(where: { $0.id == sourceID }),
+              let targetIndex = folders.firstIndex(where: { $0.id == targetID }) else {
+            return false
+        }
+
+        var existing = Set(folders[targetIndex].appIDs)
+        folders[targetIndex].appIDs.append(contentsOf: source.appIDs.filter { existing.insert($0).inserted })
+        folders.removeAll { $0.id == sourceID }
+        itemOrderIDs.removeAll { $0 == sourceID }
+        if openedFolderID == sourceID { leaveOpenedFolder() }
+        persistFolders()
+        persistItemOrder()
+        reconcileLaunchpadItems()
+        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+        return true
+    }
+
+    /// Replace a folder at its current root position with its member apps.
+    @discardableResult
+    func dissolveFolder(_ folderID: String) -> [String]? {
+        guard allowsUserLayoutEditing,
+              let folderIndex = folders.firstIndex(where: { $0.id == folderID }) else { return nil }
+        let members = folders[folderIndex].appIDs
+        let rootIndex = itemOrderIDs.firstIndex(of: folderID)
+            ?? launchpadItems.firstIndex(where: { $0.id == folderID })
+            ?? itemOrderIDs.endIndex
+        folders.remove(at: folderIndex)
+        itemOrderIDs.removeAll { $0 == folderID || members.contains($0) }
+        itemOrderIDs.insert(contentsOf: members, at: min(rootIndex, itemOrderIDs.endIndex))
+        if openedFolderID == folderID { leaveOpenedFolder() }
+        persistFolders()
+        persistItemOrder()
+        reconcileLaunchpadItems()
+        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+        return members
+    }
+
+    /// Move an app from its current location into a folder. This supports both
+    /// root apps and apps currently residing in another folder.
+    @discardableResult
+    func moveAppToFolder(appID: String, folderID: String) -> Bool {
+        guard allowsUserLayoutEditing,
+              let targetIndex = folders.firstIndex(where: { $0.id == folderID }),
+              !folders[targetIndex].appIDs.contains(appID),
+              app(withID: appID) != nil else { return false }
+
+        if let sourceIndex = folders.firstIndex(where: { $0.appIDs.contains(appID) }) {
+            folders[sourceIndex].appIDs.removeAll { $0 == appID }
+        } else {
+            itemOrderIDs.removeAll { $0 == appID }
+        }
+
+        // Removing an empty source folder may shift the target's array index, so
+        // resolve it again before appending.
+        let emptyFolderIDs = Set(folders.filter(\.appIDs.isEmpty).map(\.id))
+        folders.removeAll { emptyFolderIDs.contains($0.id) }
+        itemOrderIDs.removeAll { emptyFolderIDs.contains($0) }
+        guard let refreshedTarget = folders.firstIndex(where: { $0.id == folderID }) else {
+            return false
+        }
+        folders[refreshedTarget].appIDs.append(appID)
+        if let openedFolderID, emptyFolderIDs.contains(openedFolderID) {
+            leaveOpenedFolder()
+        }
+        persistFolders()
+        persistItemOrder()
+        reconcileLaunchpadItems()
+        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+        return true
+    }
+
+    /// Remove an app to the root, immediately after its former folder.
+    @discardableResult
+    func removeAppFromFolder(appID: String, folderID: String) -> Bool {
+        guard allowsUserLayoutEditing,
+              let folderIndex = folders.firstIndex(where: { $0.id == folderID }),
+              folders[folderIndex].appIDs.contains(appID) else { return false }
+
+        let rootFolderIndex = itemOrderIDs.firstIndex(of: folderID)
+            ?? launchpadItems.firstIndex(where: { $0.id == folderID })
+            ?? itemOrderIDs.endIndex
+        folders[folderIndex].appIDs.removeAll { $0 == appID }
+        itemOrderIDs.removeAll { $0 == appID }
+
+        if folders[folderIndex].appIDs.isEmpty {
+            folders.remove(at: folderIndex)
+            itemOrderIDs.removeAll { $0 == folderID }
+            itemOrderIDs.insert(appID, at: min(rootFolderIndex, itemOrderIDs.endIndex))
+            if openedFolderID == folderID { leaveOpenedFolder() }
+        } else {
+            let currentFolderOrder = itemOrderIDs.firstIndex(of: folderID)
+                ?? min(rootFolderIndex, itemOrderIDs.endIndex)
+            itemOrderIDs.insert(appID, at: min(currentFolderOrder + 1, itemOrderIDs.endIndex))
+        }
+
+        persistFolders()
+        persistItemOrder()
+        reconcileLaunchpadItems()
+        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+        return true
+    }
+
+    /// Place selected members beside their folder on the root grid, preserving
+    /// the order they had inside the folder.
+    @discardableResult
+    func removeAppsFromFolder(_ appIDs: [String], folderID: String) -> Bool {
+        guard allowsUserLayoutEditing,
+              let folderIndex = folders.firstIndex(where: { $0.id == folderID }) else { return false }
+        let selected = Set(appIDs)
+        let removed = folders[folderIndex].appIDs.filter { selected.contains($0) }
+        guard !removed.isEmpty else { return false }
+        let removedSet = Set(removed)
+
+        let folderRootIndex = itemOrderIDs.firstIndex(of: folderID)
+            ?? launchpadItems.firstIndex(where: { $0.id == folderID })
+            ?? itemOrderIDs.endIndex
+        folders[folderIndex].appIDs.removeAll { removedSet.contains($0) }
+        itemOrderIDs.removeAll { removedSet.contains($0) }
+        if folders[folderIndex].appIDs.isEmpty {
+            folders.remove(at: folderIndex)
+            itemOrderIDs.removeAll { $0 == folderID }
+            itemOrderIDs.insert(contentsOf: removed, at: min(folderRootIndex, itemOrderIDs.endIndex))
+            if openedFolderID == folderID { leaveOpenedFolder() }
+        } else {
+            let currentFolderIndex = itemOrderIDs.firstIndex(of: folderID)
+                ?? min(folderRootIndex, itemOrderIDs.endIndex)
+            itemOrderIDs.insert(contentsOf: removed, at: min(currentFolderIndex + 1, itemOrderIDs.endIndex))
+        }
+
+        persistFolders()
+        persistItemOrder()
+        reconcileLaunchpadItems()
+        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+        return true
+    }
+
+    /// Combine two top-level app items into one folder. The target app stays
+    /// first, matching the usual Launchpad/iOS folder creation behavior.
+    @discardableResult
+    func createFolder(draggedAppID: String, targetAppID: String) -> AppFolder? {
+        guard allowsUserLayoutEditing,
+              draggedAppID != targetAppID,
+              launchpadItems.contains(where: { $0.id == draggedAppID && isApp($0) }),
+              launchpadItems.contains(where: { $0.id == targetAppID && isApp($0) }) else {
+            return nil
+        }
+
+        let folder = AppFolder(name: L10n.tr("launchpad.folder"), appIDs: [targetAppID, draggedAppID])
+        folders.append(folder)
+        let targetIndex = itemOrderIDs.firstIndex(of: targetAppID)
+            ?? launchpadItems.firstIndex(where: { $0.id == targetAppID })
+            ?? itemOrderIDs.endIndex
+        let draggedIndex = itemOrderIDs.firstIndex(of: draggedAppID)
+        let insertionIndex = targetIndex - ((draggedIndex ?? targetIndex) < targetIndex ? 1 : 0)
+        itemOrderIDs.removeAll { $0 == draggedAppID || $0 == targetAppID }
+        itemOrderIDs.insert(folder.id, at: min(max(insertionIndex, 0), itemOrderIDs.endIndex))
+        persistFolders()
+        persistItemOrder()
+        reconcileLaunchpadItems()
+        NotificationCenter.default.post(name: .qlaunchpadStoreChanged, object: nil)
+        return folder
+    }
+
+    /// Move a top-level app into an existing folder. Nested folders are not
+    /// created; dragging a folder remains a top-level reorder operation.
+    func moveAppIntoFolder(appID: String, folderID: String) {
+        guard !isSearching,
+              launchpadItems.contains(where: { $0.id == appID && isApp($0) }) else { return }
+        _ = moveAppToFolder(appID: appID, folderID: folderID)
+    }
+
+    // MARK: Presentation
+
+    func beginPresenting() {
+        presentation = .presenting
+        presentationProgress = 0
+        isKeyboardNavigationActive = false
+        focusFirstAppOnCurrentPage()
+    }
+
+    func markVisible() {
+        presentation = .visible
+        presentationProgress = 1
+    }
+
+    func beginDismissing() {
+        presentation = .dismissing
+    }
+
+    func markHidden() {
+        presentation = .hidden
+        presentationProgress = 0
+        isKeyboardNavigationActive = false
+        leaveOpenedFolder()
+        isDraggingFolderApp = false
+        isFolderRemovalTargeted = false
+        // Clear search when closed so next open shows full grid.
+        if !searchText.isEmpty {
+            updateSearch("")
+        }
+    }
+
+    private func normalized(_ value: String) -> String {
+        value.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+            .lowercased()
+    }
+
+    private func refreshFilteredApps(resetPage: Bool) {
+        let matcher = AppSearchMatcher(query: searchText)
+        let query = normalized(searchText.trimmingCharacters(in: .whitespacesAndNewlines))
+        // Pinyin input may contain spaces, apostrophes, hyphens, or other
+        // syllable separators; the matcher compacts it before checking metadata.
+        let rankedApps = apps.enumerated().compactMap { index, app -> (Int, Int, AppInfo)? in
+            let isHidden = hiddenAppIDs.contains(app.id)
+            if isHidden && (query.isEmpty || !showHiddenAppsInSearch) {
+                return nil
+            }
+
+            guard !query.isEmpty else { return (0, index, app) }
+            guard let rank = matcher.rank(
+                name: app.name,
+                bundleIdentifier: app.bundleIdentifier,
+                pinyin: app.pinyin
+            ) else {
+                return nil
+            }
+            return (rank.rawValue, index, app)
+        }
+        filteredApps = rankedApps
+            .sorted { lhs, rhs in
+                lhs.0 == rhs.0 ? lhs.1 < rhs.1 : lhs.0 < rhs.0
+            }
+            .map(\.2)
+
+        if resetPage {
+            pageOffset = 0
+            targetPage = 0
+            pageVelocity = 0
+        } else {
+            let lastPage = Double(max(pageCount - 1, 0))
+            pageOffset = min(pageOffset, lastPage)
+            targetPage = min(targetPage, lastPage)
+        }
+        keyboardFocusID = activeDisplayItems.first?.id
+    }
+
+    private func persistHiddenApps() {
+        persistLayout()
+    }
+
+    private func persistApplicationSources() {
+        UserDefaults.standard.set(customApplicationSourcePaths, forKey: LaunchpadPersistence.customSourcesKey)
+    }
+
+    private func isApp(_ item: LaunchpadItem) -> Bool {
+        if case .app = item { return true }
+        return false
+    }
+
+    private func knownApps() -> [LaunchpadKnownApp] {
+        apps.map {
+            LaunchpadKnownApp(
+                id: $0.id,
+                bundleIdentifier: $0.bundleIdentifier,
+                name: $0.name,
+                path: $0.url.standardizedFileURL.path
+            )
+        }
+    }
+
+    private func adoptPersistedLayout() {
+        let layout = LaunchpadPreferenceStore.readLayout(domain: Self.preferenceDomain)
+        LaunchpadPreferenceStore.writeThroughToStandardDefaults(layout)
+        itemOrderIDs = layout.itemOrder
+        hiddenAppIDs = Set(layout.hiddenIDs)
+        folders = (try? LaunchpadPreferenceStore.decodeFolders(layout.foldersData)) ?? []
+    }
+
+    private func cancelActiveDrag() {
+        isDraggingFolderApp = false
+        isFolderRemovalTargeted = false
+        dragGeneration += 1
+    }
+
+    private func reconcileLaunchpadItems(persist: Bool = true) {
+        let result = LaunchpadLayoutReconciler.reconcile(
+            apps: knownApps(),
+            folders: folders,
+            order: itemOrderIDs,
+            hidden: hiddenAppIDs
+        )
+        folders = result.folders
+        itemOrderIDs = result.order
+        if persist {
+            persistLayout()
+        }
+        rebuildLaunchpadItems()
+    }
+
+    private func clampPageOffsetToCatalogBounds() {
+        let lastPage = Double(max(pageCount - 1, 0))
+        if pageOffset > lastPage || targetPage > lastPage {
+            pageOffset = min(max(pageOffset, 0), lastPage)
+            targetPage = min(max(targetPage, 0), lastPage)
+            pageVelocity = 0
+            ensureKeyboardFocus(onPage: Int(targetPage))
+        }
+    }
+
+    private func rebuildLaunchpadItems() {
+        let folderByID = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0) })
+        launchpadItems = itemOrderIDs.compactMap { id in
+            if let folder = folderByID[id] { return .folder(folder) }
+            guard let app = apps.first(where: { $0.id == id }) else { return nil }
+            return .app(app)
+        }
+        clampPageOffsetToCatalogBounds()
+    }
+
+    private func persistLayout() {
+        // An empty catalog is the first-scan window, not a real layout. Persisting
+        // a reconcile of `apps = []` would write an empty grid over a live import.
+        guard !apps.isEmpty else { return }
+        guard let foldersData = try? LaunchpadPreferenceStore.encodeFolders(folders) else { return }
+        LaunchpadPreferenceStore.writeLayout(
+            domain: Self.preferenceDomain,
+            LaunchpadPersistedLayout(
+                itemOrder: itemOrderIDs,
+                foldersData: foldersData,
+                hiddenIDs: hiddenAppIDs.sorted()
+            )
+        )
+    }
+
+    private func persistFolders() {
+        persistLayout()
+    }
+
+    private func persistItemOrder() {
+        persistLayout()
+    }
+}

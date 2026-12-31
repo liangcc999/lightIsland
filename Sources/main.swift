@@ -702,12 +702,15 @@ final class IslandPanel: NSPanel {
     }
 }
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
     let player = Player()
     private let adjustments = SystemAdjustments()
     private let settings = IslandSettings()
+    private let statusOverview = StatusOverviewController()
     private let keyboardCleaning = KeyboardCleaning()
     private let notificationBanners = NotificationBanners()
+    private lazy var launchpad = LaunchpadController()
     private var panels: [CGDirectDisplayID: IslandPanel] = [:]
     private var panelScreens: [CGDirectDisplayID: NSScreen] = [:]
     private var expandedDisplay: CGDirectDisplayID?
@@ -753,16 +756,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         settings.$showsMenuBarIcon.removeDuplicates().sink { [weak self] visible in
             self?.setMenuBarIconVisible(visible)
         }.store(in: &settingsObservations)
+        statusOverview.onOpenSettings = { [weak self] in self?.showSettings() }
+        statusOverview.onQuit = { [weak self] in self?.quit() }
+        settings.$statusOverviewEnabled.removeDuplicates().sink { [weak self] enabled in
+            self?.statusOverview.setVisible(enabled)
+        }.store(in: &settingsObservations)
         let workspace = NSWorkspace.shared.notificationCenter
         cleaningSleepObserver = workspace.publisher(for: NSWorkspace.willSleepNotification)
             .merge(with: workspace.publisher(for: NSWorkspace.sessionDidResignActiveNotification))
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.keyboardCleaning.stop() }
+        workspace.publisher(for: NSWorkspace.screensDidSleepNotification)
+            .merge(with: workspace.publisher(for: NSWorkspace.willSleepNotification))
+            .merge(with: workspace.publisher(for: NSWorkspace.screensDidWakeNotification))
+            .merge(with: workspace.publisher(for: NSWorkspace.didWakeNotification))
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] note in
+                let asleep = note.name == NSWorkspace.screensDidSleepNotification || note.name == NSWorkspace.willSleepNotification
+                self?.adjustments.setScreensAsleep(asleep)
+            }.store(in: &settingsObservations)
         keyboardCleaning.$isActive.removeDuplicates().dropFirst().sink { [weak self] active in
             self?.adjustments.setKeyboardCleaningActive(active)
+            if active { self?.launchpad.hideImmediately() }
         }.store(in: &settingsObservations)
         NotificationCenter.default.addObserver(self, selector: #selector(screenChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
-        timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in self?.checkHover() }
+        let hoverTimer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                let pointer = NSEvent.mouseLocation
+                self?.statusOverview.checkHover(at: pointer)
+                self?.checkHover(at: pointer)
+            }
+        }
+        hoverTimer.tolerance = 0.01
+        RunLoop.main.add(hoverTimer, forMode: .common)
+        timer = hoverTimer
 
         let previewExpanded = CommandLine.arguments.contains("--preview-expanded")
         let animationTest = CommandLine.arguments.contains("--animation-test")
@@ -775,17 +802,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.expand(on: nil) }
             }
         } else {
-            visibilityObservation = player.$track.map(\.hasTrack).removeDuplicates().sink { [weak self] hasTrack in
-                if hasTrack { self?.setMusicVisible(true) }
-                else { self?.hidePanel() }
-            }
+            visibilityObservation = player.$track.map(\.hasTrack).removeDuplicates()
+                // Published emits before assigning the track. Order the panel after SwiftUI can read the new metadata.
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    guard let self else { return }
+                    if self.player.track.hasTrack { self.setMusicVisible(true) }
+                    else { self.hidePanel() }
+                }
         }
         adjustments.onPresentationChange = { [weak self] adjusting in
             guard let self else { return }
-            let display = adjusting ? self.activeDisplay() : nil
+            let external = self.adjustments.current?.displayID
+            let display = adjusting ? (external ?? self.activeDisplay()) : nil
             guard display != self.adjustmentDisplay else { return }
+            let previous = self.adjustmentDisplay
             if adjusting { self.closeAfter = nil }
             self.adjustmentDisplay = display
+            if !self.settings.externalDisplaysEnabled,
+               (external.map { $0 != self.primaryDisplay } == true || previous.map { $0 != self.primaryDisplay } == true) {
+                self.reconcilePanels(includeExternal: false)
+                return
+            }
             self.updatePresentations(animated: false)
             self.updatePanelVisibility()
             if !adjusting { self.confirmNotificationIsVisible() }
@@ -799,14 +837,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 self.player.stop()
             }
         }.store(in: &settingsObservations)
-        settings.$adjustmentsEnabled.removeDuplicates().sink { [weak self] enabled in
-            guard let self else { return }
-            if enabled {
-                self.adjustments.start(displayID: self.primaryDisplay)
-            } else {
-                self.adjustments.stop()
-            }
-        }.store(in: &settingsObservations)
+        settings.$adjustmentsEnabled.removeDuplicates()
+            .combineLatest(settings.$externalBrightnessEnabled.removeDuplicates())
+            .sink { [weak self] systemHUD, brightness in
+                self?.adjustments.configure(systemHUD: systemHUD, externalBrightness: brightness)
+            }.store(in: &settingsObservations)
         settings.$externalDisplaysEnabled.removeDuplicates().dropFirst().sink { [weak self] enabled in
             self?.reconcilePanels(includeExternal: enabled)
         }.store(in: &settingsObservations)
@@ -835,6 +870,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             }
         } else {
             settings.configureDefaultLoginItem()
+            launchpad.canShow = { [weak self] in self?.keyboardCleaning.isActive == false }
+            launchpad.onOpenSettings = { [weak self] in
+                guard let self else { return }
+                self.settings.page = .launchpad
+                self.showSettings()
+            }
+            launchpad.start()
         }
     }
     private func setMenuBarIconVisible(_ visible: Bool) {
@@ -857,7 +899,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         stopKeyboardCleaningItem?.target = self
         stopKeyboardCleaningItem?.isHidden = true
         menu.addItem(withTitle: "设置…", action: #selector(showSettings), keyEquivalent: ",").target = self
-        let permission = menu.addItem(withTitle: "启用系统提示替换…", action: #selector(enableHUDReplacement), keyEquivalent: "")
+        let permission = menu.addItem(withTitle: "授予按键控制权限…", action: #selector(enableHUDReplacement), keyEquivalent: "")
         permission.target = self
         hudPermissionItem = permission
         menu.addItem(withTitle: "退出", action: #selector(quit), keyEquivalent: "q").target = self
@@ -868,14 +910,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         keyboardCleaning.refreshPermission()
         stopKeyboardCleaningItem?.isHidden = !keyboardCleaning.isActive
         adjustments.refreshKeyAuthorization()
-        hudPermissionItem?.isHidden = !settings.adjustmentsEnabled || adjustments.hasHUDReplacementPermission
+        hudPermissionItem?.isHidden = !(settings.adjustmentsEnabled || settings.externalBrightnessEnabled) || adjustments.hasHUDReplacementPermission
     }
     @objc private func showSettings() {
+        launchpad.hideImmediately()
         keyboardCleaning.refreshPermission()
         settings.refreshLoginItem()
         if settingsWindow == nil {
             let content = IslandSettingsView(settings: settings, adjustments: adjustments, keyboardCleaning: keyboardCleaning,
-                                             notificationBanners: notificationBanners)
+                                             notificationBanners: notificationBanners, launchpad: launchpad)
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 470),
                                   styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
             window.title = "LightIsland 设置"
@@ -896,6 +939,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     func windowDidResignKey(_ notification: Notification) { settingsWindow?.level = .normal }
     @objc private func stopKeyboardCleaning() { keyboardCleaning.stop() }
     func applicationDidBecomeActive(_ notification: Notification) {
+        adjustments.refreshKeyAuthorization()
         keyboardCleaning.refreshPermission()
         settings.refreshLoginItem()
     }
@@ -905,11 +949,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
     @objc private func enableHUDReplacement() { adjustments.requestHUDReplacement() }
     @objc func screenChanged() {
-        adjustments.setDisplay(primaryDisplay)
+        if settings.externalBrightnessEnabled { adjustments.refreshExternalDisplays() }
         reconcilePanels(includeExternal: settings.externalDisplaysEnabled)
     }
     private func reconcilePanels(includeExternal: Bool) {
-        let screens = includeExternal ? NSScreen.screens : [primaryScreen].compactMap { $0 }
+        let brightnessDisplay = adjustments.current?.displayID
+        let screens = includeExternal ? NSScreen.screens : NSScreen.screens.filter { screen in
+            guard let id = displayID(for: screen) else { return false }
+            return id == primaryDisplay || id == brightnessDisplay
+        }
         panelScreens = Dictionary(uniqueKeysWithValues: screens.compactMap { screen in
             guard let id = displayID(for: screen), CGDisplayMirrorsDisplay(id) == kCGNullDirectDisplay else { return nil }
             return (id, screen)
@@ -926,7 +974,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             panels[id] = panel
             panel.contentView = makeContentView(for: screen, presentation: panel.presentationState)
         }
-        if adjustments.current != nil, adjustmentDisplay.flatMap({ panels[$0] }) == nil {
+        if let brightnessDisplay {
+            adjustmentDisplay = panels[brightnessDisplay] == nil ? nil : brightnessDisplay
+        } else if adjustments.current != nil, adjustmentDisplay.flatMap({ panels[$0] }) == nil {
             adjustmentDisplay = activeDisplay()
         }
         if currentNotification != nil, notificationDisplay.flatMap({ panels[$0] }) == nil {
@@ -953,6 +1003,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     @objc func quit() { NSApp.terminate(nil) }
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
+        launchpad.stop()
+        statusOverview.setVisible(false)
         notificationBanners.stop()
         notificationDismissal?.cancel()
         adjustments.stop()
@@ -1024,7 +1076,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
     private func activeDisplay() -> CGDirectDisplayID? {
         let pointer = NSEvent.mouseLocation
-        return panelScreens.first(where: { $0.value.frame.contains(pointer) })?.key
+        return panelScreens.first(where: { id, screen in
+            (settings.externalDisplaysEnabled || id == primaryDisplay) && screen.frame.contains(pointer)
+        })?.key
             ?? (panelScreens[primaryDisplay] == nil ? nil : primaryDisplay)
             ?? panelScreens.keys.min()
     }
@@ -1130,7 +1184,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 }
 
-let app = NSApplication.shared
-let delegate = AppDelegate()
-app.delegate = delegate
-app.run()
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    let delegate = AppDelegate()
+    app.delegate = delegate
+    app.run()
+}
