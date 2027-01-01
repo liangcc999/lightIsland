@@ -101,7 +101,7 @@ struct IslandSettingsView: View {
     @ObservedObject var settings: IslandSettings
     @ObservedObject var adjustments: SystemAdjustments
     @ObservedObject var keyboardCleaning: KeyboardCleaning
-    @ObservedObject var notificationBanners: NotificationBanners
+    @ObservedObject var notificationInbox: NotificationInbox
     let launchpad: LaunchpadController
 
     var body: some View {
@@ -198,11 +198,19 @@ struct IslandSettingsView: View {
         settingRow("扩展屏上岛", description: "在扩展显示器顶部显示灵动岛。面板只在当前操作的屏幕展开。",
                    symbol: "display.2", tint: .blue, isOn: $settings.externalDisplaysEnabled)
         rowDivider
-        settingRow("通知上岛", description: "读取系统通知横幅的标题和正文，在灵动岛展示后尝试关闭原横幅。",
+        settingRow("通知上岛", description: "显示微信、ChatGPT 和 Codex 的新通知，悬停保持展开，移开 3.5 秒后收起，点击可打开来源应用。开启桌面横幅并授予辅助功能权限时可直接监听横幅。关闭横幅后从通知数据库读取。",
                    symbol: "bell.fill", tint: .orange, isOn: $settings.notificationsEnabled)
-        if settings.notificationsEnabled && !notificationBanners.hasPermission {
+        if settings.notificationsEnabled, let issue = notificationInbox.issue {
             rowDivider
-            permissionRow("通知上岛需要辅助功能权限才能读取通知中心。", open: AccessibilityPermission.openSettings)
+            if issue == .permission {
+                permissionRow("无法读取通知数据库。请为 LightIsland 开启完全磁盘访问权限，然后重新打开应用。") {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+            } else {
+                permissionRow("系统通知数据库暂时不可用。", buttonTitle: "重新连接", open: notificationInbox.start)
+            }
         }
     }
 

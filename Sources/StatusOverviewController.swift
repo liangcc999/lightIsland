@@ -221,10 +221,7 @@ final class StatusOverviewController: NSObject, CLLocationManagerDelegate {
         guard item != nil, !readingInFlight else { return }
         readingInFlight = true
         let generation = generation
-        let applications = showsMemory ? Dictionary(NSWorkspace.shared.runningApplications.compactMap { app -> (pid_t, String)? in
-            guard app.activationPolicy == .regular, !app.isTerminated, let name = app.localizedName else { return nil }
-            return (app.processIdentifier, name)
-        }, uniquingKeysWith: { first, _ in first }) : nil
+        let applications = showsMemory ? StatusOverviewMetrics.RunningApps(NSWorkspace.shared.runningApplications) : nil
         readingsQueue.async { [weak self] in
             let indicator = StatusOverviewMetrics.indicator()
             let memory = applications.map(StatusOverviewMetrics.appMemory)
@@ -248,6 +245,7 @@ final class StatusOverviewController: NSObject, CLLocationManagerDelegate {
                     let rows = memory.map { reading in
                         var row = reading
                         let previous = cached[row.id]
+                        if applications?.names[row.id] == nil { return row }
                         row.icon = (previous?.name == row.name ? previous?.icon : nil)
                             ?? NSRunningApplication(processIdentifier: row.id)?.icon
                         return row

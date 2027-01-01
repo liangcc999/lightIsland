@@ -145,6 +145,8 @@ struct StatusOverviewView: View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(spacing: 0) {
+                    StatusTransferRow()
+                    Divider().padding(.horizontal, 12)
                     if let battery = model.indicator.battery {
                         headingRow("电量", symbol: "battery.100") {
                             Text(verbatim: "\(battery.percent)%")
@@ -296,30 +298,43 @@ struct StatusOverviewView: View {
     private var memoryRows: some View {
         VStack(spacing: 0) {
             if model.applications.isEmpty {
-                messageRow(model.memoryLoaded ? "没有可用的应用内存数据" : "正在读取应用内存…") { EmptyView() }
+                messageRow(model.memoryLoaded ? "没有可用的内存数据" : "正在读取内存…") { EmptyView() }
             }
-            ForEach(model.applications) { app in
-                HStack(spacing: 8) {
-                    Group {
-                        if let icon = app.icon {
-                            Image(nsImage: icon).resizable().aspectRatio(contentMode: .fit)
-                        } else {
-                            Image(systemName: "app").foregroundStyle(.secondary)
-                        }
+            if !model.applications.isEmpty {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(model.applications) { app in memoryRow(app) }
                     }
-                    .frame(width: 17, height: 17)
-                    .frame(width: 20)
-                    .accessibilityHidden(true)
-                    Text(app.name).lineLimit(1).help(app.name)
-                    Spacer(minLength: 8)
-                    MemoryUsageButton(app: app) { quitApplication(app) }
                 }
-                .font(.system(size: 12)).padding(.horizontal, 12).frame(height: 24)
+                .frame(height: CGFloat(min(8, model.applications.count)) * 24)
             }
             if let error = model.memoryActionError {
                 messageRow(error) { EmptyView() }
             }
         }
+    }
+
+    private func memoryRow(_ app: StatusMemoryApp) -> some View {
+        HStack(spacing: 8) {
+            Group {
+                if let icon = app.icon {
+                    Image(nsImage: icon).resizable().aspectRatio(contentMode: .fit)
+                } else {
+                    Image(systemName: "app").foregroundStyle(.secondary)
+                }
+            }
+            .frame(width: 17, height: 17)
+            .frame(width: 20)
+            .accessibilityHidden(true)
+            Text(app.name).lineLimit(1).help(app.name)
+            Spacer(minLength: 8)
+            if app.canQuit {
+                MemoryUsageButton(app: app) { quitApplication(app) }
+            } else {
+                Text(app.displaySize).monospacedDigit().foregroundStyle(.secondary)
+            }
+        }
+        .font(.system(size: 12)).padding(.horizontal, 12).frame(height: 24)
     }
 
     private func messageRow<Trailing: View>(_ text: String, @ViewBuilder trailing: () -> Trailing) -> some View {
@@ -334,6 +349,62 @@ struct StatusOverviewView: View {
     private struct ContentHeight: PreferenceKey {
         static let defaultValue: CGFloat = 0
         static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+    }
+}
+
+private struct StatusTransferRow: View {
+    @State private var download = "—"
+    @State private var upload = "—"
+    @State private var disk = "—"
+
+    var body: some View {
+        HStack(spacing: 4) {
+            metric("下载速度", symbol: "arrow.down", value: download)
+            Spacer(minLength: 0)
+            metric("上传速度", symbol: "arrow.up", value: upload)
+            Spacer(minLength: 0)
+            metric("启动磁盘：已用 / 总容量", symbol: "internaldrive", value: disk)
+        }
+        .font(.system(size: 12).monospacedDigit())
+        .lineLimit(1)
+        .minimumScaleFactor(0.85)
+        .padding(.horizontal, 12)
+        .frame(height: 33)
+        .task {
+            var previous: StatusNetworkSample?
+            while !Task.isCancelled {
+                let (network, usage) = await Self.readMetrics()
+                guard !Task.isCancelled else { return }
+                let rates = network?.rates(since: previous)
+                previous = network
+                download = rates.map { Self.speed($0.download) } ?? "—"
+                upload = rates.map { Self.speed($0.upload) } ?? "—"
+                disk = usage.map { String(format: "%.0f / %.0f G", Double($0.used) / 1e9, Double($0.total) / 1e9) } ?? "—"
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+
+    nonisolated private static func readMetrics() async -> (StatusNetworkSample?, StatusDiskUsage?) {
+        (StatusNetworkSample.read(), StatusDiskUsage.read())
+    }
+
+    private static func speed(_ bytes: Double) -> String {
+        if bytes >= 1e9 { return String(format: "%.1f GB/s", bytes / 1e9) }
+        if bytes >= 1e6 { return String(format: "%.1f MB/s", bytes / 1e6) }
+        if bytes >= 1e3 { return String(format: "%.0f KB/s", bytes / 1e3) }
+        return String(format: "%.0f B/s", bytes)
+    }
+
+    private func metric(_ title: String, symbol: String, value: String) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: symbol).font(.system(size: 11)).foregroundStyle(.secondary)
+            Text(verbatim: value)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityValue(value)
+        .help(title)
     }
 }
 

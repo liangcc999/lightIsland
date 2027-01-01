@@ -375,6 +375,8 @@ struct IslandView: View {
     let collapsedHeight: CGFloat
     let expandedWidth: CGFloat
     let expandedHeight: CGFloat
+    let openNotification: (IslandNotification) -> Void
+    let dismissNotification: () -> Void
     let openSourceAndCollapse: () -> Void
     @State private var hoveringProgress = false
 
@@ -421,20 +423,37 @@ struct IslandView: View {
                         .frame(width: expandedWidth, height: adjustmentHeight)
                         .transition(.identity)
                 } else if let notification = presentationState.notification {
-                    IslandNotificationView(notification: notification)
-                        .padding(.horizontal, 40)
-                        .frame(height: notificationExtraHeight)
+                    Button { openNotification(notification) } label: {
+                        IslandNotificationView(notification: notification)
+                            .padding(.horizontal, 40)
+                            .frame(height: notificationExtraHeight)
+                            .padding(.top, collapsedHeight)
+                            .frame(width: expandedWidth, height: notificationHeight, alignment: .top)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("打开来源应用")
+                    .overlay(alignment: .trailing) {
+                        Button(action: dismissNotification) {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                                .frame(width: 24, height: 28)
+                        }
+                        .buttonStyle(.plain)
                         .padding(.top, collapsedHeight)
-                        .frame(width: expandedWidth, height: notificationHeight, alignment: .top)
-                        .transition(.identity)
+                        .padding(.trailing, 35)
+                        .help("收起通知")
+                        .accessibilityLabel("收起通知")
+                    }
+                        .transition(.opacity)
                 } else {
                     musicLayers
                 }
             }
             .foregroundStyle(.white)
             .clipShape(shape)
-            .animation(presentation == .adjustment || presentation == .notification ? nil : .timingCurve(0.42, 0, 0.58, 1, duration: islandResizeDuration),
-                       value: presentationState.expanded)
+            .animation(presentation == .adjustment ? nil : .timingCurve(0.42, 0, 0.58, 1, duration: islandResizeDuration),
+                       value: presentation)
     }
 
     private var musicLayers: some View {
@@ -592,7 +611,7 @@ final class IslandHostingView: NSHostingView<IslandView> {
 
 final class IslandPanel: NSPanel {
     enum Visibility {
-        case hidden, idlePreview, music, temporary
+        case hidden, idlePreview, music, temporary, notification
     }
 
     let contextMenu = NSMenu()
@@ -616,6 +635,12 @@ final class IslandPanel: NSPanel {
 
         if target == .hidden {
             ignoresMouseEvents = true
+            if previous == .notification && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                let dismissal = DispatchWorkItem { [weak self] in self?.dismiss() }
+                pendingDismissal = dismissal
+                DispatchQueue.main.asyncAfter(deadline: .now() + islandResizeDuration, execute: dismissal)
+                return
+            }
             guard (previous == .idlePreview || previous == .music), !presentationState.expanded,
                   !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
                 dismiss()
@@ -709,7 +734,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private let settings = IslandSettings()
     private let statusOverview = StatusOverviewController()
     private let keyboardCleaning = KeyboardCleaning()
-    private let notificationBanners = NotificationBanners()
+    private let notificationInbox = NotificationInbox()
     private lazy var launchpad = LaunchpadController()
     private var panels: [CGDirectDisplayID: IslandPanel] = [:]
     private var panelScreens: [CGDirectDisplayID: NSScreen] = [:]
@@ -717,9 +742,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var idleHoverDisplay: CGDirectDisplayID?
     private var adjustmentDisplay: CGDirectDisplayID?
     private var notificationDisplay: CGDirectDisplayID?
+    private var notificationHovered = false
+    private var notificationTimeout: DispatchWorkItem?
     private var currentNotification: IslandNotification?
-    private var notificationDidAppear: (() -> Void)?
-    private var notificationDismissal: DispatchWorkItem?
     private var waitsForHoverExit: CGDirectDisplayID?
     var timer: Timer?
     var closeAfter: Date?
@@ -826,7 +851,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             }
             self.updatePresentations(animated: false)
             self.updatePanelVisibility()
-            if !adjusting { self.confirmNotificationIsVisible() }
         }
         settings.$musicEnabled.removeDuplicates().sink { [weak self] enabled in
             guard let self else { return }
@@ -845,20 +869,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         settings.$externalDisplaysEnabled.removeDuplicates().dropFirst().sink { [weak self] enabled in
             self?.reconcilePanels(includeExternal: enabled)
         }.store(in: &settingsObservations)
-        notificationBanners.onBanner = { [weak self] notification, dismiss in
-            self?.showNotification(notification, dismiss: dismiss)
+        notificationInbox.onNotification = { [weak self] notification in
+            self?.showNotification(notification)
         }
         settings.$notificationsEnabled.removeDuplicates().sink { [weak self] enabled in
             guard let self else { return }
             if enabled {
-                self.notificationBanners.start()
+                self.notificationInbox.start()
             } else {
-                self.notificationBanners.stop()
+                self.notificationInbox.stop()
                 self.clearNotification()
             }
-        }.store(in: &settingsObservations)
-        notificationBanners.$hasPermission.removeDuplicates().dropFirst().sink { [weak self] granted in
-            if !granted { self?.clearNotification() }
         }.store(in: &settingsObservations)
         if CommandLine.arguments.contains("--smoke-test") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
@@ -918,7 +939,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         settings.refreshLoginItem()
         if settingsWindow == nil {
             let content = IslandSettingsView(settings: settings, adjustments: adjustments, keyboardCleaning: keyboardCleaning,
-                                             notificationBanners: notificationBanners, launchpad: launchpad)
+                                             notificationInbox: notificationInbox, launchpad: launchpad)
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 470),
                                   styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
             window.title = "LightIsland 设置"
@@ -939,6 +960,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     func windowDidResignKey(_ notification: Notification) { settingsWindow?.level = .normal }
     @objc private func stopKeyboardCleaning() { keyboardCleaning.stop() }
     func applicationDidBecomeActive(_ notification: Notification) {
+        notificationInbox.refreshBannerAccess()
         adjustments.refreshKeyAuthorization()
         keyboardCleaning.refreshPermission()
         settings.refreshLoginItem()
@@ -984,7 +1006,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         updatePresentations(animated: false)
         updatePanelVisibility()
-        confirmNotificationIsVisible()
     }
     private func makePanel() -> IslandPanel {
         let panel = IslandPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -1005,8 +1026,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         timer?.invalidate()
         launchpad.stop()
         statusOverview.setVisible(false)
-        notificationBanners.stop()
-        notificationDismissal?.cancel()
+        notificationInbox.stop()
+        notificationTimeout?.cancel()
         adjustments.stop()
         keyboardCleaning.stop()
         player.stop()
@@ -1037,7 +1058,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private func updatePanelVisibility() {
         let temporaryDisplay = adjustmentDisplay ?? notificationDisplay
         for (id, panel) in panels {
-            if id == temporaryDisplay { panel.updateVisibility(.temporary) }
+            if id == temporaryDisplay {
+                panel.updateVisibility(adjustmentDisplay == nil ? .notification : .temporary)
+            }
             else if musicVisible { panel.updateVisibility(.music) }
             else if temporaryDisplay == nil && id == idleHoverDisplay { panel.updateVisibility(.idlePreview) }
             else { panel.updateVisibility(.hidden) }
@@ -1050,6 +1073,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                               notchHeight: metrics.notch, idleInitialWidth: idleInitialWidth,
                               collapsedWidth: metrics.collapsedWidth, collapsedHeight: metrics.height,
                               expandedWidth: min(350, screen.frame.width), expandedHeight: metrics.notch + 130,
+                              openNotification: { [weak self] notification in
+                                  guard let self, self.currentNotification == notification,
+                                        let id = notification.bundleID,
+                                        let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { return }
+                                  NSWorkspace.shared.openApplication(at: url, configuration: .init())
+                                  self.clearNotification()
+                              },
+                              dismissNotification: { [weak self] in self?.clearNotification() },
                               openSourceAndCollapse: { [weak self] in self?.openSourceAndCollapse() })
         let hosting = IslandHostingView(rootView: root)
         hosting.sizingOptions = []
@@ -1088,7 +1119,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             let expanded = adjustmentDisplay == nil && notificationDisplay == nil && id == expandedDisplay
             let adjusting = id == adjustmentDisplay
             let notification = adjustmentDisplay == nil && id == notificationDisplay ? currentNotification : nil
-            let shouldAnimate = animated && (expandedDisplay == nil || expanded)
+            let shouldAnimate = animated && (expandedDisplay == nil || expanded || panel.presentationState.notification != nil)
             panel.fit(to: panelFrame(on: screen, expanded: expanded, adjusting: adjusting, notifying: notification != nil),
                       animated: shouldAnimate)
             if panel.presentationState.expanded != expanded { panel.presentationState.expanded = expanded }
@@ -1096,35 +1127,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             if panel.presentationState.notification != notification { panel.presentationState.notification = notification }
         }
     }
-    private func showNotification(_ notification: IslandNotification, dismiss: @escaping () -> Void) {
+    private func showNotification(_ notification: IslandNotification) {
         guard let display = activeDisplay() else { return }
-        notificationDismissal?.cancel()
-        currentNotification = notification
-        notificationDidAppear = dismiss
+        notificationTimeout?.cancel()
+        let opening = notificationDisplay != display
         notificationDisplay = display
         closeAfter = nil
-        updatePresentations(animated: false)
         updatePanelVisibility()
-        confirmNotificationIsVisible()
-        let dismissal = DispatchWorkItem { [weak self] in self?.clearNotification() }
-        notificationDismissal = dismissal
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: dismissal)
+        if opening {
+            // Commit the compact layout before expanding a previously hidden panel.
+            panels[display]?.displayIfNeeded()
+        }
+        currentNotification = notification
+        updatePresentations(animated: true)
+        notificationHovered = isPointerOverNotification(NSEvent.mouseLocation)
+        scheduleNotificationTimeout()
     }
-    private func confirmNotificationIsVisible() {
-        guard adjustmentDisplay == nil, let id = notificationDisplay,
-              let panel = panels[id], panel.isVisible, panel.presentationState.notification != nil else { return }
-        let dismiss = notificationDidAppear
-        notificationDidAppear = nil
-        dismiss?()
+    private func isPointerOverNotification(_ point: NSPoint) -> Bool {
+        guard adjustmentDisplay == nil, let id = notificationDisplay, let screen = panelScreens[id] else { return false }
+        return panelFrame(on: screen, expanded: false, notifying: true).contains(point)
+    }
+    private func scheduleNotificationTimeout() {
+        notificationTimeout?.cancel()
+        notificationTimeout = nil
+        guard !notificationHovered else { return }
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if self.isPointerOverNotification(NSEvent.mouseLocation) {
+                self.notificationHovered = true
+                return
+            }
+            self.clearNotification()
+        }
+        notificationTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: timeout)
     }
     private func clearNotification() {
-        notificationDismissal?.cancel()
-        notificationDismissal = nil
-        notificationDidAppear = nil
+        notificationTimeout?.cancel()
+        notificationTimeout = nil
         guard currentNotification != nil else { return }
         currentNotification = nil
         notificationDisplay = nil
-        updatePresentations(animated: false)
+        updatePresentations(animated: true)
         updatePanelVisibility()
     }
     private func expand(on display: CGDirectDisplayID?) {
@@ -1141,6 +1185,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         player.openSource()
     }
     func checkHover(at point: NSPoint = NSEvent.mouseLocation) {
+        if currentNotification != nil {
+            let inside = isPointerOverNotification(point)
+            if inside != notificationHovered {
+                notificationHovered = inside
+                scheduleNotificationTimeout()
+            }
+        }
         guard adjustmentDisplay == nil, notificationDisplay == nil else {
             setIdleHoverDisplay(nil)
             return

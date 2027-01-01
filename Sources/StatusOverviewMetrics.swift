@@ -33,6 +33,7 @@ struct StatusMemoryApp: Identifiable, Equatable {
     let id: pid_t
     let name: String
     let bytes: UInt64
+    var canQuit = false
     var icon: NSImage?
 
     var displaySize: String {
@@ -49,6 +50,59 @@ struct StatusOverviewReading: Equatable {
     var memoryPressure = 0
 
     var isMemoryPressureHigh: Bool { memoryPressure > 80 }
+}
+
+struct StatusNetworkSample {
+    struct Bytes {
+        let received: UInt64
+        let sent: UInt64
+    }
+
+    let timestamp: TimeInterval
+    let interfaces: [String: Bytes]
+
+    func rates(since previous: Self?) -> (download: Double, upload: Double)? {
+        guard let previous, timestamp > previous.timestamp else { return nil }
+        var download = 0.0
+        var upload = 0.0
+        for (name, bytes) in interfaces {
+            guard let old = previous.interfaces[name] else { continue }
+            if bytes.received >= old.received { download += Double(bytes.received - old.received) }
+            if bytes.sent >= old.sent { upload += Double(bytes.sent - old.sent) }
+        }
+        let seconds = timestamp - previous.timestamp
+        return (download / seconds, upload / seconds)
+    }
+
+    static func read() -> Self? {
+        var mib = [CTL_NET, AF_LINK, NETLINK_GENERIC, IFMIB_IFALLDATA, 0, IFDATA_GENERAL]
+        var size = 0
+        let stride = MemoryLayout<ifmibdata>.stride
+        guard sysctl(&mib, 6, nil, &size, nil, 0) == 0, size > 0, size.isMultiple(of: stride) else { return nil }
+        var rows = [ifmibdata](repeating: ifmibdata(), count: size / stride)
+        guard sysctl(&mib, 6, &rows, &size, nil, 0) == 0 else { return nil }
+        var interfaces: [String: Bytes] = [:]
+        for row in rows.prefix(size / stride) where row.ifmd_flags & UInt32(IFF_UP) != 0 {
+            let name = withUnsafeBytes(of: row.ifmd_name) { String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self) }
+            // Count the physical Wi-Fi, Ethernet and cellular links once, below VPN tunnels.
+            guard name.hasPrefix("en") || row.ifmd_data.ifi_type == IFT_CELLULAR else { continue }
+            interfaces[name] = Bytes(received: row.ifmd_data.ifi_ibytes, sent: row.ifmd_data.ifi_obytes)
+        }
+        return Self(timestamp: ProcessInfo.processInfo.systemUptime, interfaces: interfaces)
+    }
+}
+
+struct StatusDiskUsage {
+    let used: Int
+    let total: Int
+
+    static func read() -> Self? {
+        let root = URL(fileURLWithPath: "/")
+        guard let capacity = try? root.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityKey]),
+              let total = capacity.volumeTotalCapacity, let free = capacity.volumeAvailableCapacity,
+              total > 0, (0...total).contains(free) else { return nil }
+        return Self(used: total - free, total: total)
+    }
 }
 
 enum StatusOverviewMetrics {
@@ -91,44 +145,91 @@ enum StatusOverviewMetrics {
         }
     }
 
-    static func appMemory(_ applications: [pid_t: String]) -> [StatusMemoryApp] {
-        guard !applications.isEmpty else { return [] }
-        let expected = proc_listallpids(nil, 0)
-        var pids = [pid_t](repeating: 0, count: max(32, Int(expected) + 32))
-        let count = pids.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
-        let processes = pids.prefix(max(0, Int(count)))
-        var parents: [pid_t: pid_t] = [:]
-        for pid in processes where pid > 1 {
-            var info = proc_bsdinfo()
-            let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
-            if proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size {
-                parents[pid] = pid_t(info.pbi_ppid)
+    struct RunningApps {
+        var names: [pid_t: String] = [:]
+        var owners: [pid_t: pid_t] = [:]
+        var regular: Set<pid_t> = []
+
+        init(_ apps: [NSRunningApplication]) {
+            var bundles: [URL: [pid_t]] = [:]
+            var locations: [pid_t: URL] = [:]
+            for app in apps where !app.isTerminated {
+                let pid = app.processIdentifier
+                names[pid] = app.localizedName
+                if app.activationPolicy == .regular { regular.insert(pid) }
+                guard let url = app.bundleURL?.standardizedFileURL else { continue }
+                locations[pid] = url
+                if url.pathExtension == "app" { bundles[url, default: []].append(pid) }
             }
+            for (pid, url) in locations {
+                // Embedded helpers can be launched separately by launchd.
+                var container = url.deletingLastPathComponent()
+                var owner: pid_t? = bundles[url] == nil ? nil : pid
+                while container.path != "/" && !container.path.isEmpty {
+                    if let hosts = bundles[container], hosts.count == 1 { owner = hosts[0] }
+                    container.deleteLastPathComponent()
+                }
+                owners[pid] = owner
+            }
+        }
+    }
+
+    private static let responsiblePID: (@convention(c) (pid_t) -> pid_t)? = {
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "responsibility_get_pid_responsible_for_pid") else { return nil }
+        return unsafeBitCast(symbol, to: (@convention(c) (pid_t) -> pid_t).self)
+    }()
+
+    static func appMemory(_ apps: RunningApps) -> [StatusMemoryApp] {
+        // top can read footprints for system processes such as WindowServer.
+        let sample = Process()
+        sample.executableURL = URL(fileURLWithPath: "/usr/bin/top")
+        sample.arguments = ["-l", "1", "-R", "-F", "-stats", "pid,ppid,mem,command"]
+        let pipe = Pipe()
+        sample.standardOutput = pipe
+        guard (try? sample.run()) != nil else { return [] }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        sample.waitUntilExit()
+        guard sample.terminationStatus == 0 else { return [] }
+
+        var parents: [pid_t: pid_t] = [:]
+        var sizes: [pid_t: UInt64] = [:]
+        var names = apps.names
+        for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
+            let columns = line.split(maxSplits: 3, whereSeparator: { $0.isWhitespace })
+            guard columns.count == 4, let pid = pid_t(columns[0]), let parent = pid_t(columns[1]),
+                  pid != sample.processIdentifier, let bytes = topBytes(columns[2]) else { continue }
+            parents[pid] = parent
+            sizes[pid] = processFootprint(pid) ?? bytes
+            if names[pid] == nil { names[pid] = columns[3].trimmingCharacters(in: .whitespaces) }
         }
 
-        // Assign child processes to the closest running app, so helper memory
-        // is included without counting an independently listed app twice.
-        var owners = Dictionary(uniqueKeysWithValues: applications.keys.map { ($0, $0) })
         var totals: [pid_t: UInt64] = [:]
-        for pid in Set(parents.keys).union(applications.keys) {
+        for (pid, bytes) in sizes {
             var ancestor = pid
-            var chain: [pid_t] = []
-            while owners[ancestor] == nil, let parent = parents[ancestor], parent > 1, parent != ancestor {
-                if chain.contains(ancestor) { break }
-                chain.append(ancestor)
+            var visited: Set<pid_t> = []
+            while apps.owners[ancestor] == nil, let parent = parents[ancestor],
+                  parent > 1, visited.insert(ancestor).inserted {
                 ancestor = parent
             }
-            let owner = owners[ancestor] ?? 0
-            for child in chain { owners[child] = owner }
-            guard owner != 0, let footprint = processFootprint(pid) else { continue }
-            totals[owner, default: 0] += footprint
+            // WebKit and other XPC services may have launchd as their parent.
+            let owner = apps.owners[ancestor] ?? (responsiblePID?(pid)).flatMap { apps.owners[$0] } ?? pid
+            totals[owner, default: 0] += bytes
         }
-        return totals.compactMap { pid, bytes in
-            applications[pid].map { StatusMemoryApp(id: pid, name: $0, bytes: bytes) }
+        return totals.map { pid, bytes in
+            StatusMemoryApp(id: pid, name: names[pid] ?? "PID \(pid)", bytes: bytes,
+                            canQuit: apps.regular.contains(pid))
         }.sorted {
             if $0.bytes != $1.bytes { return $0.bytes > $1.bytes }
             return $0.id < $1.id
-        }.prefix(8).map { $0 }
+        }
+    }
+
+    private static func topBytes(_ value: Substring) -> UInt64? {
+        let number = value.prefix { $0.isNumber || $0 == "." }
+        guard let amount = Double(number) else { return nil }
+        let units = ["": 1, "B": 1, "K": 1024, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40]
+        guard let unit = units[String(value.dropFirst(number.count))] else { return nil }
+        return UInt64(amount * Double(unit))
     }
 
     private static func processFootprint(_ pid: pid_t) -> UInt64? {
