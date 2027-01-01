@@ -23,8 +23,8 @@ final class StatusOverviewModel: ObservableObject {
 
 enum StatusOverviewGlyph {
     static let size = NSSize(width: 20, height: 22)
-    private static let ringWidth: CGFloat = 2.2
-    private static let wifiRadius: CGFloat = 6.8
+    private static let ringWidth: CGFloat = 1.9
+    private static let wifiRadius: CGFloat = 7.5
 
     static func image(for reading: StatusOverviewReading, chargingPhase: Double?, onDarkMenuBar: Bool) -> NSImage {
         let foreground: NSColor = onDarkMenuBar ? .white : NSColor(white: 0.12, alpha: 1)
@@ -64,7 +64,7 @@ enum StatusOverviewGlyph {
                      bars: StatusWiFi.signalBars(reading.wifi.rssi), color: foreground)
 
             (reading.isMemoryPressureHigh ? yellow : green).setFill()
-            let dotRadius: CGFloat = 1.45
+            let dotRadius: CGFloat = 1.25
             for offset: CGFloat in [-3.95, 0, 3.95] {
                 let y = center.y - (radius * radius - offset * offset).squareRoot() - 0.5
                 NSBezierPath(ovalIn: NSRect(x: center.x + offset - dotRadius, y: y - dotRadius,
@@ -98,7 +98,7 @@ enum StatusOverviewGlyph {
         let left: CGFloat = 132
         let right: CGFloat = 48
         // Filled circular sectors keep both edges on the same rays from the tip.
-        let bands: [ClosedRange<CGFloat>] = [0...2.4, 3.25...4.6, 5.45...wifiRadius]
+        let bands: [ClosedRange<CGFloat>] = [0...2.65, 3.6...5.1, 6.0...wifiRadius]
         for (index, band) in bands.enumerated() {
             let path = NSBezierPath()
             path.appendArc(withCenter: apex, radius: band.upperBound, startAngle: left, endAngle: right, clockwise: true)
