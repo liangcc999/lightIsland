@@ -915,9 +915,6 @@ private final class FolderGlassPlateItemView: NSView {
                 ProcessInfo.processInfo.operatingSystemVersion.majorVersion == 26
 
             glass.style = isMacOS26 ? .clear : .regular
-            if #available(macOS 27.0, *) {
-                glass.effectIsInteractive = false
-            }
             glass.autoresizingMask = [.width, .height]
             glass.isHidden = (materialStyle == .regular)
             addSubview(glass, positioned: .below, relativeTo: sunkContainerView)
