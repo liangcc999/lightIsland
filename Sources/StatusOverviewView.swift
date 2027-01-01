@@ -353,6 +353,7 @@ struct StatusOverviewView: View {
 }
 
 private struct StatusTransferRow: View {
+    private static let speedColumnWidth: CGFloat = 94
     @State private var download = "—"
     @State private var upload = "—"
     @State private var disk = "—"
@@ -360,10 +361,11 @@ private struct StatusTransferRow: View {
     var body: some View {
         HStack(spacing: 4) {
             metric("下载速度", symbol: "arrow.down", value: download)
-            Spacer(minLength: 0)
+                .frame(width: Self.speedColumnWidth, alignment: .leading)
             metric("上传速度", symbol: "arrow.up", value: upload)
-            Spacer(minLength: 0)
+                .frame(width: Self.speedColumnWidth, alignment: .leading)
             metric("启动磁盘：已用 / 总容量", symbol: "internaldrive", value: disk)
+                .frame(maxWidth: .infinity, alignment: .trailing)
         }
         .font(.system(size: 12).monospacedDigit())
         .lineLimit(1)

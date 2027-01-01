@@ -98,9 +98,13 @@ struct StatusDiskUsage {
 
     static func read() -> Self? {
         let root = URL(fileURLWithPath: "/")
-        guard let capacity = try? root.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityKey]),
-              let total = capacity.volumeTotalCapacity, let free = capacity.volumeAvailableCapacity,
-              total > 0, (0...total).contains(free) else { return nil }
+        guard let capacity = try? root.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]),
+              let total = capacity.volumeTotalCapacity, total > 0 else { return nil }
+        // Storage Settings includes space macOS can reclaim on demand.
+        if let available = capacity.volumeAvailableCapacityForImportantUsage, (0...Int64(total)).contains(available) {
+            return Self(used: total - Int(available), total: total)
+        }
+        guard let free = capacity.volumeAvailableCapacity, (0...total).contains(free) else { return nil }
         return Self(used: total - free, total: total)
     }
 }
@@ -215,12 +219,13 @@ enum StatusOverviewMetrics {
             let owner = apps.owners[ancestor] ?? (responsiblePID?(pid)).flatMap { apps.owners[$0] } ?? pid
             totals[owner, default: 0] += bytes
         }
-        return totals.map { pid, bytes in
+        let ranked = totals.sorted {
+            if $0.value != $1.value { return $0.value > $1.value }
+            return $0.key < $1.key
+        }
+        return ranked.prefix(15).map { pid, bytes in
             StatusMemoryApp(id: pid, name: names[pid] ?? "PID \(pid)", bytes: bytes,
                             canQuit: apps.regular.contains(pid))
-        }.sorted {
-            if $0.bytes != $1.bytes { return $0.bytes > $1.bytes }
-            return $0.id < $1.id
         }
     }
 
